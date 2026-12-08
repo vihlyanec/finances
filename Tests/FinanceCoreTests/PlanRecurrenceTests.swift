@@ -79,6 +79,51 @@ private func date(_ year: Int, _ month: Int, _ day: Int, calendar: Calendar = re
     #expect(throws: LedgerError.planOccurrence) { try ledger.add(invalid, calendar: recurrenceCalendar) }
 }
 
+@Test func pendingPlanOccurrencesHideCompletedAndSkippedRepeats() throws {
+    let account = Account(name: "Тестовый счёт")
+    var ledger = Ledger()
+    ledger.accounts = [account]
+    let rule = Plan(kind: .expense, title: "Плановый платёж", amount: 10_000, date: date(2026, 12, 7),
+                    accountID: account.id, recurrence: .weekly)
+    try ledger.add(rule)
+    let completed = date(2026, 12, 7)
+    let partial = date(2026, 12, 14)
+    let recordedInAdvance = date(2026, 12, 21)
+    let unpaid = date(2026, 12, 28)
+    var payment = Entry(kind: .expense, title: "Платёж", amount: 10_000, date: completed,
+                        accountID: account.id, planID: rule.id, planOccurrenceDate: completed)
+    let installment = Entry(kind: .expense, title: "Частичный платёж", amount: 4_000, date: completed,
+                            accountID: account.id, planID: rule.id, planOccurrenceDate: partial)
+    let advance = Entry(kind: .expense, title: "Записанный платёж", amount: 12_000, date: recordedInAdvance,
+                        accountID: account.id, planID: rule.id, planOccurrenceDate: recordedInAdvance)
+    try ledger.add(payment, calendar: recurrenceCalendar)
+    try ledger.add(installment, calendar: recurrenceCalendar)
+    try ledger.add(advance, calendar: recurrenceCalendar)
+
+    func pendingDates(_ ledger: Ledger) -> [Date] {
+        let december = ledger.plannedOccurrences(
+            from: date(2026, 12, 1), through: date(2026, 12, 31), calendar: recurrenceCalendar
+        )
+        return ledger.pendingPlanOccurrences(december, calendar: recurrenceCalendar).map(\.date)
+    }
+
+    #expect(pendingDates(ledger) == [partial, unpaid])
+    let occurrence = PlanOccurrence(plan: rule, date: partial, calendar: recurrenceCalendar)
+    try ledger.setPlanOccurrenceSkipped(occurrence, skipped: true, calendar: recurrenceCalendar)
+    #expect(pendingDates(ledger) == [unpaid])
+    #expect(ledger.entries == [payment, installment, advance])
+
+    let skipped = ledger.skippedPlanOccurrences(calendar: recurrenceCalendar)
+    #expect(skipped.map(\.id) == [occurrence.id])
+    let restorable = try #require(skipped.first)
+    try ledger.setPlanOccurrenceSkipped(restorable, skipped: false, calendar: recurrenceCalendar)
+    #expect(pendingDates(ledger) == [partial, unpaid])
+
+    payment.amount = 9_000
+    try ledger.add(payment, calendar: recurrenceCalendar)
+    #expect(pendingDates(ledger) == [completed, partial, unpaid])
+}
+
 @Test func editingTheRuleRetainsItsHistoricalActualDate() throws {
     let account = Account(name: "Основной")
     var ledger = Ledger()
@@ -97,6 +142,7 @@ private func date(_ year: Int, _ month: Int, _ day: Int, calendar: Calendar = re
     #expect(history.count == 1)
     #expect(history.first?.date == date(2026, 1, 7))
     #expect(history.first?.isScheduled == false)
+    #expect(ledger.pendingPlanOccurrences(history, calendar: recurrenceCalendar).isEmpty)
 
     actual.planOccurrenceDate = date(2026, 1, 7)
     actual.note = "Уточнение к операции"

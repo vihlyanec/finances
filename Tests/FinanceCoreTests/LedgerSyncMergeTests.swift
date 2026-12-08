@@ -51,6 +51,36 @@ private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
     #expect(merged.accountSidebarSettings?.groups.first?.name == "Основные карты")
 }
 
+@Test func syncPreservesAccountMovesAlongsideChangesOnAnotherDevice() throws {
+    let base = Ledger.starter(now: syncDate)
+    let main = base.accounts[0]
+    let bills = base.accounts[1]
+    let reserve = base.accounts[2]
+    let preferred = Account(name: "Новый основной")
+    let appended = Account(name: "Накопления")
+
+    var local = base
+    local.accounts.append(preferred)
+    local.moveAccount(preferred.id, up: true)
+    local.moveAccount(preferred.id, up: true)
+    local.moveAccount(preferred.id, up: true)
+    local.accounts.append(appended)
+
+    let income = Entry(kind: .income, title: "Выплата", amount: 35_000, date: syncDate, accountID: main.id)
+    var remote = base
+    try remote.add(income)
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(merged.accounts == [preferred, main, bills, reserve, appended])
+    #expect(merged.entries == [income])
+
+    local.moveAccount(reserve.id, up: true)
+    local.moveAccount(reserve.id, up: true)
+    let moved = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(moved.accounts == [preferred, reserve, main, bills, appended])
+    #expect(moved.entries == [income])
+}
+
 @Test func syncPreservesPlanRemovalAndTheOtherDevicesOrder() throws {
     var base = Ledger.starter(now: syncDate)
     let main = base.accounts[0].id

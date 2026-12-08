@@ -62,6 +62,13 @@ public struct Ledger: Codable, Sendable, Equatable {
         accounts[index] = updated
     }
 
+    public mutating func moveAccount(_ id: UUID, up: Bool) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let destination = up ? index - 1 : index + 1
+        guard accounts.indices.contains(destination) else { return }
+        accounts.swapAt(index, destination)
+    }
+
     public mutating func add(_ entry: Entry, calendar: Calendar = .current) throws {
         if entry.kind == .adjustment {
             guard entry.amount != 0 && entry.amount.magnitude <= UInt64(Self.maxAmount) else {

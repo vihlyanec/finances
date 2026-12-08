@@ -14,11 +14,12 @@
 
 1. Повышайте `CFBundleShortVersionString` и `CFBundleVersion` в `Resources/Info.plist`, `MARKETING_VERSION` и `CURRENT_PROJECT_VERSION` в `Finances.xcodeproj`. Версия использует формат `X.Y.Z`, номер сборки растёт с каждым выпуском.
 2. Проверьте изменения командой `swift test` и отправьте коммит в `main`.
-3. Поставьте на этот коммит тег `vX.Y.Z`, где `X.Y.Z` совпадает с версией из `Resources/Info.plist`, и отправьте тег. Например, для будущей версии 1.16.3:
+3. Поставьте на этот коммит тег с версией из `Resources/Info.plist` и отправьте тег.
 
    ```sh
-   git tag -a v1.16.3 -m 'Финансы 1.16.3'
-   git push origin v1.16.3
+   version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+   git tag -a "v$version" -m "Финансы $version"
+   git push origin "v$version"
    ```
 
 GitHub Actions запустит тесты на Xcode 27, соберёт универсальное приложение и опубликует ZIP с контрольной суммой в GitHub Releases. Пользователи получат предложение обновиться при следующей проверке. Для локальной сборки запустите `Scripts/build-app.sh` с Xcode 27.

@@ -56,7 +56,8 @@ public extension Ledger {
 
         var merged = baseline
         merged.accounts = try mergeRecords(baseline.accounts, local.accounts, remote.accounts,
-                                           section: "Счета", key: \.id, resolve: mergeAccount)
+                                           section: "Счета", key: \.id, resolve: mergeAccount,
+                                           preserveSecondaryInsertions: true)
         merged.categories = try mergeRecords(baseline.categories, local.categories, remote.categories,
                                              section: "Категории", key: \.id)
         merged.entries = try mergeRecords(baseline.entries, local.entries, remote.entries,
@@ -95,7 +96,7 @@ extension Ledger {
 
 private func mergeRecords<Row: Equatable, Key: Hashable>(
     _ base: [Row], _ local: [Row], _ remote: [Row], section: String, key: (Row) -> Key,
-    resolve: ((Row?, Row?, Row?) -> Row?)? = nil
+    resolve: ((Row?, Row?, Row?) -> Row?)? = nil, preserveSecondaryInsertions: Bool = false
 ) throws -> [Row] {
     func index(_ rows: [Row]) throws -> [Key: Row] {
         var result: [Key: Row] = [:]
@@ -133,7 +134,31 @@ private func mergeRecords<Row: Equatable, Key: Hashable>(
     }
     let primary = localMoved && !remoteMoved ? local : remote
     let secondary = localMoved && !remoteMoved ? remote : local
-    return (primary + secondary).compactMap { values.removeValue(forKey: key($0)) }
+    let ordered = primary.compactMap { values.removeValue(forKey: key($0)) }
+    guard preserveSecondaryInsertions else {
+        return ordered + secondary.compactMap { values.removeValue(forKey: key($0)) }
+    }
+
+    // Keep an inserted account ahead of its next surviving neighbor, even before its first sync.
+    let primaryKeys = Set(ordered.map(key))
+    var nextNeighbor: Key?
+    var insertions: [Key?: [Row]] = [:]
+    for row in secondary.reversed() {
+        let id = key(row)
+        if primaryKeys.contains(id) {
+            nextNeighbor = id
+        } else if let value = values.removeValue(forKey: id) {
+            insertions[nextNeighbor, default: []].append(value)
+        }
+    }
+
+    var result: [Row] = []
+    for row in ordered {
+        result.append(contentsOf: insertions[key(row), default: []].reversed())
+        result.append(row)
+    }
+    result.append(contentsOf: insertions[nil, default: []].reversed())
+    return result
 }
 
 private enum LedgerEntrySyncKey: Hashable {

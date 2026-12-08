@@ -70,6 +70,25 @@ public extension Ledger {
         return occurrences.sorted { $0.date < $1.date }
     }
 
+    /// Once the full amount is recorded, the occurrence can be managed through its linked operations.
+    func pendingPlanOccurrences(
+        _ occurrences: [PlanOccurrence],
+        calendar: Calendar = .current
+    ) -> [PlanOccurrence] {
+        let recorded = actualsByOccurrence(through: .distantFuture, calendar: calendar)
+        return occurrences.filter {
+            $0.isScheduled && !$0.isSkipped && recorded[$0.id, default: 0] < $0.plan.amount
+        }
+    }
+
+    func skippedPlanOccurrences(calendar: Calendar = .current) -> [PlanOccurrence] {
+        plans.flatMap { plan in
+            let dates = Set((plan.skippedDates ?? []).map { calendar.startOfDay(for: $0) })
+            return dates.map { PlanOccurrence(plan: plan, date: $0, calendar: calendar) }
+        }
+        .sorted { $0.date > $1.date }
+    }
+
     func actual(
         for occurrence: PlanOccurrence,
         through date: Date = Date(),

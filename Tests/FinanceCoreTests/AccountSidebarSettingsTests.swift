@@ -2,6 +2,30 @@ import FinanceCore
 import Foundation
 import Testing
 
+@Test func accountOrderPersistsAndFollowsAccountsInTheSidebar() throws {
+    let main = Account(name: "Основной")
+    let hidden = Account(name: "Скрытый")
+    let added = Account(name: "Новый")
+    var ledger = Ledger()
+    ledger.accounts = [main, hidden, added]
+    let settings = AccountSidebarSettings(hiddenAccountIDs: [hidden.id])
+    ledger.accountSidebarSettings = settings
+
+    ledger.moveAccount(main.id, up: true)
+    ledger.moveAccount(added.id, up: false)
+    #expect(ledger.accounts == [main, hidden, added])
+
+    ledger.moveAccount(added.id, up: true)
+    ledger.moveAccount(added.id, up: true)
+    ledger.moveAccount(hidden.id, up: true)
+    #expect(ledger.accounts == [added, hidden, main])
+    ledger.moveAccount(hidden.id, up: false)
+    let restored = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(ledger))
+    #expect(restored.accounts == [added, main, hidden])
+    #expect(restored.accountSidebarSettings == settings)
+    #expect(settings.visibleAccounts(in: restored.accounts) == [added, main])
+}
+
 @Test func accountSidebarSettingsDecodeLegacyLedgersAndPersistPreferences() throws {
     let main = Account(name: "Основной")
     let reserve = Account(name: "Резерв")

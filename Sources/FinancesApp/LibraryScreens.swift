@@ -12,6 +12,7 @@ struct LibraryScreen: View {
     @State private var filter = OperationFilter.all
     @State private var expandedEntries: Set<UUID> = []
     @State private var month = Date.now
+    @State private var isReorderingAccounts = false
 
     var body: some View {
         Group {
@@ -37,6 +38,7 @@ struct LibraryScreen: View {
 
     private var operations: some View {
         let groups = Dictionary(grouping: visibleEntries) { Calendar.current.startOfDay(for: $0.date) }
+        let skipped = visibleSkippedPlans
         return VStack(alignment: .leading, spacing: 10) {
             FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
                 HStack(spacing: 7) {
@@ -79,6 +81,8 @@ struct LibraryScreen: View {
             )
             .fixedSize(horizontal: !FinanceLayout.isPhone, vertical: false)
 
+            if !skipped.isEmpty { skippedPlans(skipped) }
+
             if groups.isEmpty {
                 LibraryTable {
                     if book.entries.isEmpty {
@@ -114,6 +118,56 @@ struct LibraryScreen: View {
             return matchesAccount && matchesSearch && filter.includes(entry.kind)
         }
         .sorted { $0.date > $1.date }
+    }
+
+    private var visibleSkippedPlans: [PlanOccurrence] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return book.skippedPlanOccurrences().filter { occurrence in
+            let plan = occurrence.plan
+            let matchesAccount = selectedAccount.map { account in
+                plan.accountID == account || plan.allocations.contains { $0.accountID == account }
+            } ?? true
+            let names = [plan.title, plan.note, accountName(plan.accountID), categoryName(plan.categoryID)]
+            let matchesSearch = term.isEmpty || names.contains { $0.localizedCaseInsensitiveContains(term) }
+            return matchesAccount && matchesSearch && filter.includes(plan.kind.entryKind)
+        }
+    }
+
+    private func skippedPlans(_ occurrences: [PlanOccurrence]) -> some View {
+        LibraryTable {
+            DisclosureGroup("Пропущенные планы") {
+                LazyVStack(spacing: 0) {
+                    ForEach(occurrences) { occurrence in
+                        let plan = occurrence.plan
+                        let date = libraryDate(occurrence.date, format: "d MMM yyyy")
+                        HStack(spacing: 10) {
+                            Button { openEditor(.editPlan(plan)) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(plan.title).fontWeight(.semibold).foregroundStyle(Palette.text)
+                                    Text("\(date) · \(accountName(plan.accountID))").foregroundStyle(Palette.muted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(minHeight: 34)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(LibraryRowButtonStyle())
+                            .accessibilityHint(plan.recurrence == nil ? "Изменить план" : "Изменить правило повторения")
+
+                            LibraryAction("Восстановить", symbol: "arrow.uturn.backward") {
+                                store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: false) }
+                            }
+                            .accessibilityHint("Для «\(plan.title)» на \(date)")
+                        }
+                        if occurrence.id != occurrences.last?.id { libraryDivider }
+                    }
+                }
+                .font(.system(size: 11))
+                .padding(.top, 5)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
     }
 
     private var operationHeadline: some View {
@@ -298,6 +352,7 @@ struct LibraryScreen: View {
             book.plannedOccurrences(from: $0.start, through: $0.end.addingTimeInterval(-1), calendar: calendar)
         } ?? []
         let totals = monthTotals(occurrences: occurrences, calendar: calendar)
+        let pending = book.pendingPlanOccurrences(occurrences, calendar: calendar)
         let facts = book.actualsByOccurrence(through: ledgerToday, calendar: calendar)
         let actualNet = totals.actualIncome - totals.actualExpense
         return VStack(alignment: .leading, spacing: 16) {
@@ -317,8 +372,8 @@ struct LibraryScreen: View {
                 }
             }
 
-            planGroup("Доходы", kind: .income, occurrences: occurrences, facts: facts)
-            planGroup("Расходы", kind: .expense, occurrences: occurrences, facts: facts)
+            planGroup("Доходы", kind: .income, occurrences: pending, facts: facts)
+            planGroup("Расходы", kind: .expense, occurrences: pending, facts: facts)
         }
     }
 
@@ -370,7 +425,7 @@ struct LibraryScreen: View {
                 .background(tint.opacity(0.07))
 
                 if items.isEmpty {
-                    Text("В этом месяце пока пусто")
+                    Text("В этом месяце нет открытых планов")
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.muted)
                         .padding(.horizontal, 14)
@@ -514,19 +569,11 @@ struct LibraryScreen: View {
     private func planRow(_ occurrence: PlanOccurrence, actual: Money, tint: Color) -> some View {
         let item = occurrence.plan
         let repeats = item.recurrence != nil
-        let complete = !occurrence.isScheduled || actual >= item.amount
-        let overdue = !complete && occurrence.date < Calendar.current.startOfDay(for: ledgerToday)
+        let overdue = occurrence.date < Calendar.current.startOfDay(for: ledgerToday)
         let status: (title: String, tint: Color)
-        if occurrence.isSkipped {
-            status = ("Пропущено", Palette.muted)
-        } else if !occurrence.isScheduled {
-            status = ("Записано", Palette.positive)
-        } else {
-            status = complete ? ("Выполнено", Palette.positive)
-                : overdue ? ("Просрочено", Palette.negative)
-                : actual > 0 ? ("Частично", Palette.amber)
-                : ("Ожидается", Palette.muted)
-        }
+        if overdue { status = ("Просрочено", Palette.negative) }
+        else if actual > 0 { status = ("Частично", Palette.amber) }
+        else { status = ("Ожидается", Palette.muted) }
         let category = book.categories.first { $0.id == item.categoryID }
         let glyphTint = category.map { Palette.color($0.color) } ?? tint
 
@@ -537,9 +584,9 @@ struct LibraryScreen: View {
                         Glyph(category?.icon ?? (item.kind == .income ? "arrow.down.left" : "arrow.up.right"), tint: glyphTint, size: 28)
                         Text(item.title)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(occurrence.isSkipped ? Palette.muted : Palette.text)
+                            .foregroundStyle(Palette.text)
                             .lineLimit(1)
-                        if let recurrence = item.recurrence, occurrence.isScheduled {
+                        if let recurrence = item.recurrence {
                             Image(systemName: "repeat")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(Palette.accent)
@@ -556,14 +603,7 @@ struct LibraryScreen: View {
                         .foregroundStyle(status.tint)
                         .lineLimit(1)
                 } planned: {
-                    if occurrence.isScheduled {
-                        planAmount(item.amount, tint: occurrence.isSkipped ? Palette.muted : Palette.text,
-                                   isSkipped: occurrence.isSkipped)
-                    } else {
-                        Text("—")
-                            .foregroundStyle(Palette.muted)
-                            .accessibilityLabel("Вне текущего расписания")
-                    }
+                    planAmount(item.amount, tint: Palette.text)
                 } actual: {
                     planAmount(actual, tint: actual == 0 ? Palette.muted : tint)
                 }
@@ -575,59 +615,39 @@ struct LibraryScreen: View {
             .buttonStyle(LibraryRowButtonStyle())
             .accessibilityHint(repeats ? "Изменить правило повторения" : "Изменить план")
         } action: {
-            planRowActions(occurrence, complete: complete, tint: tint)
+            planRowActions(occurrence, tint: tint)
         }
         .frame(minHeight: 34)
     }
 
-    @ViewBuilder
-    private func planRowActions(_ occurrence: PlanOccurrence, complete: Bool, tint: Color) -> some View {
+    private func planRowActions(_ occurrence: PlanOccurrence, tint: Color) -> some View {
         let item = occurrence.plan
         let date = shortDate(occurrence.date)
         let actionHint = "Для «\(item.title)» на \(date)"
-        if occurrence.isSkipped {
-            LibraryAction("Восстановить", symbol: "arrow.uturn.backward") {
-                store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: false) }
+        return HStack(spacing: 5) {
+            Button { openEditor(.fulfillOccurrence(occurrence)) } label: {
+                Label("Записать факт", systemImage: "checkmark")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
+            .buttonStyle(LibraryCompactButtonStyle(tint: tint))
             .accessibilityHint(actionHint)
-        } else if !complete {
-            HStack(spacing: 5) {
-                Button { openEditor(.fulfillOccurrence(occurrence)) } label: {
-                    Label("Записать факт", systemImage: "checkmark")
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                .buttonStyle(LibraryCompactButtonStyle(tint: tint))
-                .accessibilityHint(actionHint)
 
-                Button {
-                    store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: true) }
-                } label: {
-                    Image(systemName: "forward.end")
-                        .frame(width: 11)
-                }
-                .buttonStyle(LibraryCompactButtonStyle(tint: Palette.muted))
-                .help("Пропустить")
-                .accessibilityLabel("Пропустить")
-                .accessibilityHint(actionHint)
+            Button {
+                store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: true) }
+            } label: {
+                Image(systemName: "forward.end")
+                    .frame(width: 11)
             }
-        } else {
-            let editLabel = item.recurrence == nil ? "Изменить план" : "Изменить правило повторения"
-            Button { openEditor(.editPlan(item)) } label: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.muted)
-                    .frame(width: 28, height: 25)
-            }
-            .buttonStyle(LibraryRowButtonStyle())
-            .help(editLabel)
-            .accessibilityLabel(editLabel)
+            .buttonStyle(LibraryCompactButtonStyle(tint: Palette.muted))
+            .help("Пропустить")
+            .accessibilityLabel("Пропустить")
+            .accessibilityHint(actionHint)
         }
     }
 
-    private func planAmount(_ value: Money, tint: Color, isSkipped: Bool = false) -> some View {
+    private func planAmount(_ value: Money, tint: Color) -> some View {
         Text(rub(value))
-            .strikethrough(isSkipped)
             .fontWeight(.semibold)
             .foregroundStyle(tint)
             .monospacedDigit()
@@ -653,8 +673,16 @@ struct LibraryScreen: View {
                     if FinanceLayout.isPhone { Spacer(minLength: 0) }
                 }
                 if !FinanceLayout.isPhone { Spacer(minLength: 8) }
-                LibraryAction("Новый счёт", symbol: "plus", primary: true) { activeSheet = .account(nil) }
-                    .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
+                HStack(spacing: 8) {
+                    if isReorderingAccounts || book.accounts.count > 1 {
+                        LibraryAction(isReorderingAccounts ? "Готово" : "Порядок счетов",
+                                      symbol: isReorderingAccounts ? "checkmark" : "arrow.up.arrow.down") {
+                            isReorderingAccounts.toggle()
+                        }
+                    }
+                    LibraryAction("Новый счёт", symbol: "plus", primary: true) { activeSheet = .account(nil) }
+                }
+                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
             }
             .padding(.bottom, 2)
 
@@ -664,9 +692,9 @@ struct LibraryScreen: View {
                 } else {
                     VStack(spacing: 0) {
                         if !FinanceLayout.isPhone { accountHeadline }
-                        ForEach(book.accounts) { account in
-                            accountRow(account)
-                            if account.id != book.accounts.last?.id { libraryDivider }
+                        ForEach(Array(book.accounts.enumerated()), id: \.element.id) { index, account in
+                            accountRow(account, at: index)
+                            if index < book.accounts.count - 1 { libraryDivider }
                         }
                     }
                 }
@@ -706,7 +734,7 @@ struct LibraryScreen: View {
         .background(Palette.raised)
     }
 
-    private func accountRow(_ account: Account) -> some View {
+    private func accountRow(_ account: Account, at index: Int) -> some View {
         let tint = Palette.color(account.color)
         return FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
             HStack(spacing: 10) {
@@ -749,14 +777,41 @@ struct LibraryScreen: View {
                     .minimumScaleFactor(0.7)
                     .frame(width: FinanceLayout.isPhone ? nil : 125, alignment: .trailing)
             }
-            accountActions(account)
-                .frame(width: FinanceLayout.isPhone ? nil : 97, alignment: .trailing)
-                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
+            Group {
+                if isReorderingAccounts {
+                    HStack(spacing: 4) {
+                        accountMoveButton(account, up: true, isDisabled: index == 0)
+                        accountMoveButton(account, up: false, isDisabled: index == book.accounts.count - 1)
+                    }
+                } else {
+                    accountActions(account)
+                }
+            }
+            .frame(width: FinanceLayout.isPhone ? nil : 97, alignment: .trailing)
+            .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
         }
         .font(.system(size: 11))
         .padding(.horizontal, 12)
         .padding(.vertical, FinanceLayout.isPhone ? 6 : 0)
         .frame(minHeight: 36)
+    }
+
+    private func accountMoveButton(_ account: Account, up: Bool, isDisabled: Bool) -> some View {
+        let title = up ? "Переместить выше" : "Переместить ниже"
+        let size: CGFloat = FinanceLayout.isPhone ? 44 : 28
+        return Button {
+            store.commit { $0.moveAccount(account.id, up: up) }
+        } label: {
+            Image(systemName: up ? "arrow.up" : "arrow.down")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isDisabled ? Palette.muted.opacity(0.45) : Palette.accent)
+                .frame(width: size, height: size)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(LibraryRowButtonStyle())
+        .disabled(isDisabled)
+        .help(title)
+        .accessibilityLabel("\(title) · \(account.name)")
     }
 
     private func accountActions(_ account: Account) -> some View {

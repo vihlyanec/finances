@@ -218,7 +218,8 @@ struct OverviewScreen: View {
                             let total = entry.postings.reduce(Int64.zero) { $0 + $1.amount }
                             let color = total > 0 ? Palette.positive : Palette.text
                             Button {
-                                if entry.kind == .interest || entry.kind == .debtIn || entry.kind == .debtOut || entry.kind == .adjustment {
+                                if entry.planID != nil || entry.kind == .interest || entry.kind == .debtIn
+                                    || entry.kind == .debtOut || entry.kind == .adjustment {
                                     select(.operations)
                                 } else {
                                     edit(.editOperation(entry))
