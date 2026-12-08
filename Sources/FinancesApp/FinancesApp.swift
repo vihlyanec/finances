@@ -15,7 +15,7 @@ struct FinancesApplication: App {
 
     var body: some Scene {
         Window("Финансы", id: "main") {
-            FinanceWindow(store: store, reminders: reminders)
+            FinanceWindow(store: store, reminders: reminders, updates: updates)
                 .frame(minWidth: 1020, minHeight: 680)
                 .onAppear {
                     quickEntry.start(store: store)
@@ -27,7 +27,7 @@ struct FinancesApplication: App {
                     set: { if !$0 { updates.notice = nil } }
                 ), presenting: updates.notice) { notice in
                     if let downloadURL = notice.downloadURL {
-                        Button("Скачать") { NSWorkspace.shared.open(downloadURL) }
+                        Button("Скачать ZIP") { NSWorkspace.shared.open(downloadURL) }
                         Button("Позже", role: .cancel) {}
                     } else {
                         Button("Закрыть", role: .cancel) {}
@@ -385,6 +385,7 @@ enum FinanceAppearance: String {
 private struct FinanceWindow: View {
     @ObservedObject var store: AppStore
     @ObservedObject var reminders: ReminderCoordinator
+    let updates: ReleaseUpdateCoordinator
     @StateObject private var advisor = FinanceAdvisor()
     @AppStorage("financeAppearance") private var savedAppearance: FinanceAppearance?
     @AppStorage("financeSidebarWorkspaceExpanded") private var workspaceExpanded = true
@@ -557,6 +558,9 @@ private struct FinanceWindow: View {
                 .menuStyle(.borderlessButton)
                 .help("Хранилище, iCloud и демонстрационный пример")
             }
+
+            ReleaseUpdateButton(updates: updates)
+                .padding(.top, store.isDemo ? 0 : 10)
         }
         .padding(.top, 18)
         .padding(.horizontal, 14)

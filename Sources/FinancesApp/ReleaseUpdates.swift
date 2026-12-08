@@ -109,6 +109,8 @@ final class ReleaseUpdateCoordinator: ObservableObject {
 
     @Published var notice: Notice?
     @Published private(set) var isChecking = false
+    @Published private(set) var availableUpdate: ReleaseUpdateFeed.Update?
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     private var nextAutomaticCheck = Date.distantPast
     private var lastOfferedVersion: String?
     private var userRequestedResult = false
@@ -126,6 +128,14 @@ final class ReleaseUpdateCoordinator: ObservableObject {
         }
     }
 
+    func openUpdates() async {
+        if let availableUpdate {
+            offer(availableUpdate)
+        } else {
+            await check(manually: true)
+        }
+    }
+
     func check(manually: Bool) async {
         if manually { userRequestedResult = true }
         guard !isChecking else { return }
@@ -138,20 +148,18 @@ final class ReleaseUpdateCoordinator: ObservableObject {
         do {
             let feed = try ReleaseUpdateFeed(
                 repository: Bundle.main.object(forInfoDictionaryKey: "FinancesUpdateRepository") as? String,
-                installedVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                installedVersion: installedVersion
             )
             let update = try await feed.latestUpdate()
             try Task.checkCancellation()
+            availableUpdate = update
             nextAutomaticCheck = Date.now.addingTimeInterval(24 * 3600)
-            if let update, userRequestedResult || update.version != lastOfferedVersion {
-                lastOfferedVersion = update.version
-                notice = Notice(
-                    title: "Доступна версия \(update.version)",
-                    message: "Распакуйте скачанный архив, закройте приложение и замените его новой версией. Записи сохранятся.",
-                    downloadURL: update.downloadURL
-                )
+            if let update {
+                if userRequestedResult || update.version != lastOfferedVersion { offer(update) }
             } else if userRequestedResult {
-                notice = Notice(title: "Обновлений нет", message: "У вас установлена актуальная версия.")
+                let message = installedVersion.map { "У вас установлена актуальная версия \($0)." }
+                    ?? "У вас установлена актуальная версия."
+                notice = Notice(title: "Обновлений нет", message: message)
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -162,6 +170,51 @@ final class ReleaseUpdateCoordinator: ObservableObject {
                 notice = Notice(title: "Не удалось проверить обновления", message: message)
             }
         }
+    }
+
+    private func offer(_ update: ReleaseUpdateFeed.Update) {
+        lastOfferedVersion = update.version
+        notice = Notice(
+            title: "Доступна версия \(update.version)",
+            message: "Скачайте и распакуйте ZIP. В «Финансах» нажмите ⌘Q, затем замените приложение в «Программах» новой копией и откройте его снова. Ваши записи сохранятся.",
+            downloadURL: update.downloadURL
+        )
+    }
+}
+
+struct ReleaseUpdateButton: View {
+    @ObservedObject var updates: ReleaseUpdateCoordinator
+
+    var body: some View {
+        let available = updates.availableUpdate
+        return Button {
+            Task { await updates.openUpdates() }
+        } label: {
+            HStack(spacing: 6) {
+                Label("Обновления", systemImage: "arrow.down.circle")
+                Spacer(minLength: 4)
+                if updates.isChecking {
+                    ProgressView().controlSize(.small)
+                } else if let version = available?.version ?? updates.installedVersion {
+                    Text(version)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(available == nil ? Palette.muted : Palette.onSolidAccent)
+                }
+            }
+            .lineLimit(1)
+        }
+        .buttonStyle(FinanceButtonStyle(primary: available != nil))
+        .disabled(updates.isChecking)
+        .accessibilityLabel("Обновления")
+        .accessibilityValue(status)
+        .help(available == nil ? "Проверить обновления" : "Скачать новую версию")
+    }
+
+    private var status: String {
+        if updates.isChecking { return "Проверка обновлений" }
+        if let update = updates.availableUpdate { return "Доступна версия \(update.version)" }
+        return updates.installedVersion.map { "Установлена версия \($0)" } ?? ""
     }
 }
 
