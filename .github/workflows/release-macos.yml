@@ -1,0 +1,54 @@
+name: Выпуск для macOS
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Проверить версию
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "v$version" != "$TAG" ]]; then
+            echo 'Тег релиза должен совпадать с версией приложения в Resources/Info.plist.' >&2
+            exit 1
+          fi
+
+      - name: Запустить тесты
+        run: swift test --jobs 3
+
+      - name: Собрать архив macOS
+        env:
+          FINANCES_BUILD_UNIVERSAL: '1'
+          FINANCES_UPDATE_REPOSITORY: ${{ github.repository }}
+        run: |
+          Scripts/build-app.sh
+          ditto -c -k --sequesterRsrc --keepParent 'Финансы.app' Finances-macOS.zip
+          shasum -a 256 Finances-macOS.zip > Finances-macOS.zip.sha256
+
+      - name: Опубликовать релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" Finances-macOS.zip Finances-macOS.zip.sha256 \
+            --verify-tag --title "Финансы $TAG" --generate-notes

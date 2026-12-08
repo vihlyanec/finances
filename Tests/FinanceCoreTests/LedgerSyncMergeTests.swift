@@ -1,0 +1,127 @@
+import FinanceCore
+import Foundation
+import Testing
+
+private let syncCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    return calendar
+}()
+
+private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
+
+@Test func freshInstallDownloadsCloudBookWithoutUploadingStarterAccounts() throws {
+    let starter = Ledger.starter(now: syncDate)
+    var existing = Ledger.starter(now: syncDate)
+    let account = try #require(existing.accounts.first)
+    try existing.add(Entry(kind: .income, title: "Зарплата", amount: 25_000, date: syncDate, accountID: account.id))
+
+    #expect(try Ledger.preparingSync(local: starter, hasLocalData: false, remote: nil, baseline: nil) == nil)
+    #expect(try Ledger.preparingSync(local: starter, hasLocalData: false, remote: existing, baseline: nil) == existing)
+    #expect(try Ledger.preparingSync(local: existing, hasLocalData: true, remote: nil, baseline: nil) == existing)
+    #expect(throws: LedgerSyncConflict.independentBooks) {
+        try Ledger.preparingSync(local: starter, hasLocalData: true, remote: existing, baseline: nil)
+    }
+    #expect(throws: LedgerSyncConflict.missingCloudBook) {
+        try Ledger.preparingSync(local: existing, hasLocalData: true, remote: nil, baseline: existing)
+    }
+}
+
+@Test func syncMergesIndependentEntriesAndSidebarVisibility() throws {
+    var base = Ledger.starter(now: syncDate)
+    let main = base.accounts[0].id
+    let reserve = base.accounts[2].id
+    let group = SidebarAccountGroup(name: "Карты", accountIDs: [main, reserve])
+    base.accountSidebarSettings = AccountSidebarSettings(hiddenAccountIDs: [main], groups: [group])
+
+    let localIncome = Entry(kind: .income, title: "Выплата", amount: 35_000, date: syncDate, accountID: main)
+    let remoteExpense = Entry(kind: .expense, title: "Интернет", amount: 9_000, date: syncDate, accountID: main)
+    var local = base
+    try local.add(localIncome)
+    local.accountSidebarSettings?.hiddenAccountIDs.insert(reserve)
+    var remote = base
+    try remote.add(remoteExpense)
+    remote.accountSidebarSettings?.hiddenAccountIDs.remove(main)
+    remote.accountSidebarSettings?.groups[0].name = "Основные карты"
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(Set(merged.entries.map(\.id)) == [localIncome.id, remoteExpense.id])
+    #expect(merged.balance(for: main, through: syncDate) == 26_000)
+    #expect(merged.accountSidebarSettings?.hiddenAccountIDs == [reserve])
+    #expect(merged.accountSidebarSettings?.groups.first?.name == "Основные карты")
+}
+
+@Test func syncPreservesPlanRemovalAndTheOtherDevicesOrder() throws {
+    var base = Ledger.starter(now: syncDate)
+    let main = base.accounts[0].id
+    let one = Plan(kind: .income, title: "Раз", amount: 10_000, date: syncDate, accountID: main)
+    let two = Plan(kind: .expense, title: "Два", amount: 20_000, date: syncDate, accountID: main)
+    let three = Plan(kind: .expense, title: "Три", amount: 30_000, date: syncDate, accountID: main)
+    let four = Plan(kind: .income, title: "Четыре", amount: 40_000, date: syncDate, accountID: main)
+    base.plans = [one, two, three]
+    var local = base
+    local.plans.removeAll { $0.id == two.id }
+    local.plans[0].title = "Уточнённая запись"
+    var remote = base
+    remote.plans = [three, two, one, four]
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(merged.plans.map(\.id) == [three.id, one.id, four.id])
+    #expect(merged.plans[1].title == "Уточнённая запись")
+}
+
+@Test func syncRejectsDivergentEditsToOneOperation() throws {
+    var base = Ledger.starter(now: syncDate)
+    let entry = Entry(kind: .expense, title: "Такси", amount: 10_000, date: syncDate, accountID: base.accounts[0].id)
+    try base.add(entry)
+    var local = base
+    var remote = base
+    local.entries[0].amount = 12_000
+    remote.entries[0].amount = 14_000
+
+    #expect(throws: LedgerSyncConflict.overlappingChange(section: "Операции")) {
+        try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    }
+    #expect(local.entries[0].amount == 12_000)
+    #expect(remote.entries[0].amount == 14_000)
+}
+
+@Test func syncRejectsConcurrentRepaymentsThatWouldExceedTheDebt() throws {
+    var base = Ledger.starter(now: syncDate)
+    let main = base.accounts[0].id
+    let debt = Debt(name: "Долг", direction: .iOwe, amount: 10_000, date: syncDate, accountID: main)
+    base.debts = [debt]
+    let first = Entry(kind: .debtOut, title: "Погашение", amount: 8_000, date: syncDate, accountID: main, debtID: debt.id)
+    let second = Entry(kind: .debtOut, title: "Погашение", amount: 7_000, date: syncDate, accountID: main, debtID: debt.id)
+    var local = base
+    try local.add(first)
+    var remote = base
+    try remote.add(second)
+
+    #expect(throws: LedgerSyncConflict.inconsistentBook(section: "Долги")) {
+        try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    }
+}
+
+@Test func dailyInterestKeepsAStableIdentityAndDoesNotDoubleWhenSynced() throws {
+    var base = Ledger()
+    let account = Account(name: "Резерв", openingBalance: 365_000, annualRate: 10, accruesDaily: true, interestStart: syncDate)
+    base.accounts = [account]
+    let next = syncCalendar.date(byAdding: .day, value: 1, to: syncDate)!
+    var local = base
+    local.accrueInterest(through: next, calendar: syncCalendar)
+    var remote = base
+    remote.accrueInterest(through: next, calendar: syncCalendar)
+    #expect(local.entries.map(\.id) == remote.entries.map(\.id))
+
+    // Older versions generated a new random identifier on every device.
+    remote.entries[0].id = UUID()
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(merged.entries.count == 1)
+    #expect(merged.balances(through: next, calendar: syncCalendar)[account.id] == 365_100)
+
+    remote.entries[0].amount = 120
+    #expect(throws: LedgerSyncConflict.overlappingChange(section: "Операции")) {
+        try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    }
+}

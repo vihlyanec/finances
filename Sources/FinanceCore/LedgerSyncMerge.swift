@@ -1,0 +1,243 @@
+import CryptoKit
+import Foundation
+
+public struct LedgerSyncBaseline: Codable, Equatable, Sendable {
+    public let accountID: String
+    public let ledger: Ledger
+
+    public init(accountID: String, ledger: Ledger) {
+        self.accountID = accountID
+        self.ledger = ledger
+    }
+}
+
+public enum LedgerSyncConflict: LocalizedError, Equatable, Sendable {
+    case independentBooks
+    case missingCloudBook
+    case overlappingChange(section: String)
+    case inconsistentBook(section: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .independentBooks:
+            "На устройстве и в iCloud уже есть разные книги. Обе сохранены. Синхронизация пока приостановлена."
+        case .missingCloudBook:
+            "Общая книга больше недоступна в iCloud. Локальная книга сохранена."
+        case .overlappingChange(let section):
+            "На двух устройствах одновременно изменились данные в разделе «\(section)». Обе версии сохранены."
+        case .inconsistentBook(let section):
+            "Изменения в разделе «\(section)» нельзя безопасно объединить. Обе версии сохранены."
+        }
+    }
+}
+
+public extension Ledger {
+    /// A device with no recorded local data may adopt an existing cloud book, but never publishes its starter data.
+    static func preparingSync(
+        local: Ledger, hasLocalData: Bool, remote: Ledger?, baseline: Ledger?
+    ) throws -> Ledger? {
+        if let baseline {
+            guard let remote else { throw LedgerSyncConflict.missingCloudBook }
+            if hasLocalData {
+                return try reconcilingSync(local: local, remote: remote, baseline: baseline)
+            }
+            return remote
+        }
+
+        guard let remote else { return hasLocalData ? local : nil }
+        guard !hasLocalData || local == remote else { throw LedgerSyncConflict.independentBooks }
+        return remote
+    }
+
+    static func reconcilingSync(local: Ledger, remote: Ledger, baseline: Ledger) throws -> Ledger {
+        // A single-sided edit cannot introduce a cross-device inconsistency.
+        if local == remote || remote == baseline { return local }
+        if local == baseline { return remote }
+
+        var merged = baseline
+        merged.accounts = try mergeRecords(baseline.accounts, local.accounts, remote.accounts,
+                                           section: "Счета", key: \.id, resolve: mergeAccount)
+        merged.categories = try mergeRecords(baseline.categories, local.categories, remote.categories,
+                                             section: "Категории", key: \.id)
+        merged.entries = try mergeRecords(baseline.entries, local.entries, remote.entries,
+                                          section: "Операции", key: LedgerEntrySyncKey.init, resolve: mergeEntry)
+        merged.plans = try mergeRecords(baseline.plans, local.plans, remote.plans,
+                                        section: "План-факт", key: \.id)
+        merged.goals = try mergeRecords(baseline.goals, local.goals, remote.goals,
+                                        section: "Цели", key: \.id)
+        merged.debts = try mergeRecords(baseline.debts, local.debts, remote.debts,
+                                        section: "Долги", key: \.id)
+        merged.allocations = try mergeRecords(baseline.allocations, local.allocations, remote.allocations,
+                                              section: "Распределение доходов", key: \.id)
+        merged.accountSidebarSettings = try mergeSidebarSettings(
+            baseline.accountSidebarSettings, local.accountSidebarSettings, remote.accountSidebarSettings
+        )
+        try merged.validateCombinedChanges()
+        return merged
+    }
+}
+
+extension Ledger {
+    /// Both devices produce the same identity when accruing interest for the same account and civil day.
+    static func interestEntryID(accountID: UUID, date: Date, calendar: Calendar) -> UUID {
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let day = gregorian.dateComponents([.era, .year, .month, .day], from: date)
+        let value = "finances.interest:\(accountID.uuidString):\(day.era ?? 1):\(day.year ?? 0):\(day.month ?? 0):\(day.day ?? 0)"
+        var bytes = Array(SHA256.hash(data: Data(value.utf8)).prefix(16))
+        // RFC 9562 custom UUID version and variant.
+        bytes[6] = (bytes[6] & 0x0F) | 0x80
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+}
+
+private func mergeRecords<Row: Equatable, Key: Hashable>(
+    _ base: [Row], _ local: [Row], _ remote: [Row], section: String, key: (Row) -> Key,
+    resolve: ((Row?, Row?, Row?) -> Row?)? = nil
+) throws -> [Row] {
+    func index(_ rows: [Row]) throws -> [Key: Row] {
+        var result: [Key: Row] = [:]
+        for row in rows {
+            guard result.updateValue(row, forKey: key(row)) == nil else {
+                throw LedgerSyncConflict.inconsistentBook(section: section)
+            }
+        }
+        return result
+    }
+
+    let b = try index(base)
+    let l = try index(local)
+    let r = try index(remote)
+    var values: [Key: Row] = [:]
+    for id in Set(b.keys).union(l.keys).union(r.keys) {
+        if l[id] == r[id] || r[id] == b[id] {
+            values[id] = l[id]
+        } else if l[id] == b[id] {
+            values[id] = r[id]
+        } else if let combined = resolve?(b[id], l[id], r[id]) {
+            values[id] = combined
+        } else {
+            throw LedgerSyncConflict.overlappingChange(section: section)
+        }
+    }
+
+    let baselineOrder = base.map(key).filter { values[$0] != nil }
+    let localOrder = local.map(key).filter { b[$0] != nil && values[$0] != nil }
+    let remoteOrder = remote.map(key).filter { b[$0] != nil && values[$0] != nil }
+    let localMoved = localOrder != baselineOrder
+    let remoteMoved = remoteOrder != baselineOrder
+    guard !localMoved || !remoteMoved || localOrder == remoteOrder else {
+        throw LedgerSyncConflict.overlappingChange(section: section)
+    }
+    let primary = localMoved && !remoteMoved ? local : remote
+    let secondary = localMoved && !remoteMoved ? remote : local
+    return (primary + secondary).compactMap { values.removeValue(forKey: key($0)) }
+}
+
+private enum LedgerEntrySyncKey: Hashable {
+    case recorded(UUID)
+    case interest(UUID, Date)
+
+    init(_ entry: Entry) {
+        self = entry.kind == .interest ? .interest(entry.accountID, entry.date) : .recorded(entry.id)
+    }
+}
+
+private func mergeEntry(_ base: Entry?, _ local: Entry?, _ remote: Entry?) -> Entry? {
+    guard var local, var remote, local.kind == .interest, remote.kind == .interest else { return nil }
+    local.id = remote.id
+    guard local == remote else { return nil }
+    if let base { remote.id = base.id }
+    return remote
+}
+
+private func mergeAccount(_ base: Account?, _ local: Account?, _ remote: Account?) -> Account? {
+    guard var local, var remote else { return nil }
+    let cursor = [local.interestProcessedThrough, remote.interestProcessedThrough].compactMap { $0 }.max()
+    local.interestProcessedThrough = nil
+    remote.interestProcessedThrough = nil
+    guard local == remote else { return nil }
+    remote.interestProcessedThrough = cursor
+    return remote
+}
+
+private func mergeSidebarSettings(
+    _ base: AccountSidebarSettings?, _ local: AccountSidebarSettings?, _ remote: AccountSidebarSettings?
+) throws -> AccountSidebarSettings? {
+    let b = base ?? AccountSidebarSettings()
+    let l = local ?? AccountSidebarSettings()
+    let r = remote ?? AccountSidebarSettings()
+    let hidden = l.hiddenAccountIDs.intersection(r.hiddenAccountIDs)
+        .union(l.hiddenAccountIDs.subtracting(b.hiddenAccountIDs))
+        .union(r.hiddenAccountIDs.subtracting(b.hiddenAccountIDs))
+    let groups = try mergeRecords(b.groups, l.groups, r.groups, section: "Группы счетов", key: \.id)
+    return hidden.isEmpty && groups.isEmpty ? nil : AccountSidebarSettings(hiddenAccountIDs: hidden, groups: groups)
+}
+
+private extension Ledger {
+    func validateCombinedChanges() throws {
+        let accountIDs = Set(accounts.map(\.id))
+        let categoryIDs = Set(categories.map(\.id))
+        let planIDs = Set(plans.map(\.id))
+        let debtDirections = Dictionary(uniqueKeysWithValues: debts.map { ($0.id, $0.direction) })
+        let goalIDs = Set(goals.map(\.id))
+
+        func contains(_ id: UUID?, in container: Set<UUID>) -> Bool {
+            id.map(container.contains) ?? true
+        }
+
+        func allocationsAreValid(_ shares: [Allocation]) -> Bool {
+            var total = Decimal.zero
+            for share in shares {
+                guard accountIDs.contains(share.accountID), let part = share.decimalPercent else { return false }
+                total += part
+            }
+            return total <= 100
+        }
+
+        guard allocationsAreValid(allocations) else {
+            throw LedgerSyncConflict.inconsistentBook(section: "Распределение доходов")
+        }
+        for plan in plans {
+            guard accountIDs.contains(plan.accountID), contains(plan.categoryID, in: categoryIDs),
+                  allocationsAreValid(plan.allocations) else {
+                throw LedgerSyncConflict.inconsistentBook(section: "План-факт")
+            }
+        }
+        for goal in goals {
+            guard contains(goal.accountID, in: accountIDs), contains(goal.savingsAccountID, in: accountIDs) else {
+                throw LedgerSyncConflict.inconsistentBook(section: "Цели")
+            }
+        }
+        var repayments: [UUID: Int128] = [:]
+        var interestIDs = Set<UUID>()
+        for entry in entries {
+            guard accountIDs.contains(entry.accountID), contains(entry.destinationID, in: accountIDs),
+                  contains(entry.categoryID, in: categoryIDs), contains(entry.planID, in: planIDs),
+                  allocationsAreValid(entry.allocations),
+                  contains(entry.goalContribution?.goalID, in: goalIDs),
+                  contains(entry.goalContribution?.accountID, in: accountIDs) else {
+                throw LedgerSyncConflict.inconsistentBook(section: "Операции")
+            }
+            if let debtID = entry.debtID {
+                guard let direction = debtDirections[debtID] else {
+                    throw LedgerSyncConflict.inconsistentBook(section: "Долги")
+                }
+                if entry.kind == direction.repaymentKind {
+                    repayments[debtID, default: 0] += Int128(entry.amount)
+                }
+            }
+            if entry.kind == .interest, !interestIDs.insert(entry.id).inserted {
+                // Deterministic identifiers protect against two different timestamps for the same civil day.
+                throw LedgerSyncConflict.inconsistentBook(section: "Проценты на остаток")
+            }
+        }
+        for debt in debts {
+            guard contains(debt.accountID, in: accountIDs), repayments[debt.id, default: 0] <= Int128(debt.amount) else {
+                throw LedgerSyncConflict.inconsistentBook(section: "Долги")
+            }
+        }
+    }
+}

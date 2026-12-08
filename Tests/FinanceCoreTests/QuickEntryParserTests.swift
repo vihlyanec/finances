@@ -1,0 +1,167 @@
+import FinanceCore
+import Foundation
+import Testing
+
+private let quickEntryCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 10_800)!
+    return calendar
+}()
+
+private func quickDate(_ year: Int, _ month: Int, _ day: Int, hour: Int = 0) -> Date {
+    quickEntryCalendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+}
+
+private let quickToday = quickDate(2026, 12, 7, hour: 21)
+
+private func parseQuickEntry(
+    _ text: String, finalize: Bool = false, completeTrailingToken: Bool = false
+) -> QuickEntryParseResult {
+    QuickEntryParser.parse(
+        text, now: quickToday, calendar: quickEntryCalendar,
+        finalize: finalize, completeTrailingToken: completeTrailingToken
+    )
+}
+
+@Test func russianRelativeDatesAreRemovedWithTheirLocalDay() {
+    let tokens = ["позавчера", "вчера", "сегодня", "Завтра", "послезавтра"]
+    for (index, token) in tokens.enumerated() {
+        let parsed = parseQuickEntry("продукты \(token) ")
+        #expect(parsed.date == quickDate(2026, 12, 5 + index))
+        #expect(parsed.text == "продукты ")
+    }
+}
+
+@Test func russianAbsoluteDatesSupportOrdinalAndNumericForms() {
+    for phrase in ["седьмого дек", "седьмое декабря", "седьмого двенадцатого", "7-го дек.", "7.12", "07.12.2026", "07/12/26"] {
+        let parsed = parseQuickEntry("продукты \(phrase)", finalize: true)
+        #expect(parsed.date == quickDate(2026, 12, 7))
+        #expect(parsed.text == "продукты")
+        #expect(parsed.amount == nil)
+    }
+    let composite = parseQuickEntry("Электричество двадцать седьмого декабря 2026 г.", finalize: true)
+    #expect(composite.date == quickDate(2026, 12, 27))
+    #expect(composite.text == "Электричество")
+    let nextYear = parseQuickEntry("платёж второго янв", finalize: true)
+    #expect(nextYear.date == quickDate(2027, 1, 2))
+}
+
+@Test func theActiveWordIsPreservedUntilItsBoundaryOrCompletion() {
+    let unfinished = parseQuickEntry("расход продукты седьмого дек")
+    #expect(unfinished.kind == .expense)
+    #expect(unfinished.date == nil)
+    #expect(unfinished.text == "продукты седьмого дек")
+
+    let paused = parseQuickEntry("продукты 1200 сегодня", completeTrailingToken: true)
+    #expect(paused.date == quickDate(2026, 12, 7))
+    #expect(paused.amount == 120_000)
+    #expect(paused.text == "продукты 1200")
+
+    let ordinaryWords = parseQuickEntry("доходность магазина и меню завтрака ", finalize: false)
+    #expect(ordinaryWords.kind == nil)
+    #expect(ordinaryWords.date == nil)
+    #expect(ordinaryWords.text == "доходность магазина и меню завтрака ")
+}
+
+@Test func moneyAndCategoryQueryHaveIndependentLifetimes() {
+    let text = "Доход перевод 12\u{202F}500,7 ₽ вчера !Оплата работы"
+    let live = parseQuickEntry(text)
+    #expect(live.kind == .income)
+    #expect(live.date == quickDate(2026, 12, 6))
+    #expect(live.amount == 1_250_070)
+    #expect(live.categoryQuery == "Оплата работы")
+    #expect(live.text == "перевод 12\u{202F}500,7 ₽ !Оплата работы")
+
+    let saved = parseQuickEntry(text, finalize: true)
+    #expect(saved.amount == 1_250_070)
+    #expect(saved.text == "перевод !Оплата работы")
+    #expect(parseQuickEntry("кофе !").categoryQuery == "")
+    #expect(parseQuickEntry("кофе").categoryQuery == nil)
+}
+
+@Test func invalidCalendarDatesDoNotBecomeAccidentalAmounts() {
+    let invalid = parseQuickEntry("платёж 31.02.2026", finalize: true)
+    #expect(invalid.date == nil)
+    #expect(invalid.amount == nil)
+    #expect(invalid.text == "платёж 31.02.2026")
+
+    let decimal = parseQuickEntry("кофе 7.12 ₽", finalize: true)
+    #expect(decimal.date == nil)
+    #expect(decimal.amount == 712)
+    #expect(decimal.text == "кофе")
+
+    let both = parseQuickEntry("кофе 7.12 320,50 руб.", finalize: true)
+    #expect(both.date == quickDate(2026, 12, 7))
+    #expect(both.amount == 32_050)
+    #expect(both.text == "кофе")
+}
+
+@Test func laterDirectivesReplaceEarlierOnesWithoutLeavingCommandsBehind() {
+    let parsed = parseQuickEntry("расход продукты вчера доход сегодня ", finalize: false)
+    #expect(parsed.kind == .income)
+    #expect(parsed.date == quickDate(2026, 12, 7))
+    #expect(parsed.text == "продукты ")
+    #expect(parseQuickEntry(parsed.text, finalize: true).date == nil)
+
+    let overlappingDates = parseQuickEntry("продукты 7-12 декабря", finalize: true)
+    #expect(overlappingDates.date == quickDate(2026, 12, 12))
+    #expect(overlappingDates.text == "продукты")
+}
+
+@Test func explicitAmountAndMultiplePickersKeepSeparateQueries() {
+    let text = "доход 7.12 !Проекты /Основной счёт =1 200,50"
+    let parsed = parseQuickEntry(text, finalize: true)
+    #expect(parsed.kind == .income)
+    #expect(parsed.date == quickDate(2026, 12, 7))
+    #expect(parsed.categoryQuery == "Проекты")
+    #expect(parsed.accountQuery == "Основной счёт")
+    #expect(parsed.amountQuery == "1 200,50")
+    #expect(parsed.amount == 120_050)
+    #expect(parsed.activeCommand == .amount)
+    #expect(parsed.title.isEmpty)
+    #expect(parsed.removingCommand(.category) == "/Основной счёт =1 200,50")
+    #expect(parsed.removingCommand(.account) == "!Проекты =1 200,50")
+    #expect(parsed.removingCommand(.amount) == "!Проекты /Основной счёт")
+}
+
+@Test func slashDatesAndTransfersKeepTheAccountCommandUnambiguous() {
+    let parsed = parseQuickEntry("перевод Аренда 7/12/2026 /Резерв", finalize: true)
+    #expect(parsed.kind == .transfer)
+    #expect(parsed.date == quickDate(2026, 12, 7))
+    #expect(parsed.title == "Аренда")
+    #expect(parsed.accountQuery == "Резерв")
+    #expect(parsed.activeCommand == .account)
+    #expect(parseQuickEntry("перевод 7/").activeCommand == nil)
+    #expect(parseQuickEntry("перевод 7/12/").activeCommand == nil)
+    #expect(parseQuickEntry("перевод /").accountQuery == "")
+}
+
+@Test func currencyDecimalsAfterAnEqualsSignCannotBecomeDates() {
+    for phrase in ["долг Виктор =7.12 завтра /Резерв", "долг Виктор /Резерв завтра =7.12"] {
+        let parsed = parseQuickEntry(phrase, finalize: true)
+        #expect(parsed.kind == .debtIn)
+        #expect(parsed.title == "Виктор")
+        #expect(parsed.date == quickDate(2026, 12, 8))
+        #expect(parsed.amount == 712)
+        #expect(parsed.accountQuery == "Резерв")
+    }
+}
+
+@Test func invalidOrIncompleteExplicitMoneyDoesNotFallBackToOtherNumbers() {
+    for amount in ["", "-50", "0", "25,999", "7/13", "50 рубляслово", "9223372036854775807"] {
+        let parsed = parseQuickEntry("продукты 900 =\(amount)", finalize: true)
+        #expect(parsed.title == "продукты 900")
+        #expect(parsed.amount == nil, "Некорректная сумма \(amount)")
+        #expect(parsed.amountQuery != nil)
+    }
+}
+
+@Test func pickerQueriesRetainKindsInCategoryAndAccountNames() {
+    let parsed = parseQuickEntry("доход Клиент 300 !Прочий доход /Вклад 1234", finalize: true)
+    #expect(parsed.kind == .income)
+    #expect(parsed.title == "Клиент")
+    #expect(parsed.amount == 30_000)
+    #expect(parsed.categoryQuery == "Прочий доход")
+    #expect(parsed.accountQuery == "Вклад 1234")
+    #expect(parsed.activeCommand == .account)
+}
