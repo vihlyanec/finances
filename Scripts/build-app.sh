@@ -17,7 +17,8 @@ fi
 "${build[@]}" --product FinanceApp
 bin_path="$("${build[@]}" --show-bin-path)"
 if [[ "${FINANCES_BUILD_UNIVERSAL:-0}" == 1 ]]; then
-    lipo -verify_arch arm64 x86_64 "$bin_path/FinanceApp"
+    lipo -verify_arch arm64 "$bin_path/FinanceApp"
+    lipo -verify_arch x86_64 "$bin_path/FinanceApp"
 fi
 
 staging="$(mktemp -d "$project/.build/finances-app.XXXXXX")"
