@@ -261,7 +261,7 @@ struct FinanceIcon: View {
         if symbol.unicodeScalars.contains(where: {
             $0.properties.isEmojiPresentation || $0.value == 0xFE0F || $0.value == 0x20E3
         }) {
-            Text(symbol).saturation(0)
+            Text(symbol)
         } else {
             Image(systemName: symbol)
         }

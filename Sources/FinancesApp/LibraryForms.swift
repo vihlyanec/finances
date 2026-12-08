@@ -384,7 +384,7 @@ struct LibraryForm: View {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
                     ForEach(iconOptions, id: \.self) { symbol in
                         Button { draft.icon = symbol } label: {
-                            Image(systemName: symbol)
+                            FinanceIcon(symbol)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(draft.icon == symbol ? tint : Palette.muted)
                                 .frame(width: 28, height: 25)
