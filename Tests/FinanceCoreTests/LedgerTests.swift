@@ -96,6 +96,42 @@ private func day(_ offset: Int) -> Date {
     #expect(ledger.balance(for: reserve.id, through: day(0)) == 18_000)
 }
 
+@Test func freeBalanceCanIncludeBillsWithoutChangingAccountType() throws {
+    let everyday = Account(name: "Основной", openingBalance: 12_000)
+    let bills = Account(name: "Обязательные платежи", openingBalance: 30_000, isSpendable: false)
+    let reserve = Account(name: "Резерв", openingBalance: 50_000, isSpendable: false)
+    let deficit = Account(name: "Задолженность", openingBalance: -2_000, isSpendable: false)
+    var ledger = Ledger()
+    ledger.accounts = [everyday, bills, reserve, deficit]
+    try ledger.add(Plan(kind: .expense, title: "Покупка", amount: 20_000, date: day(1), accountID: everyday.id))
+    try ledger.add(Plan(kind: .expense, title: "Платёж", amount: 15_000, date: day(1), accountID: bills.id))
+
+    let legacyData = try JSONEncoder().encode(ledger)
+    #expect(!String(decoding: legacyData, as: UTF8.self).contains("countsTowardFreeBalanceOverride"))
+    ledger = try JSONDecoder().decode(Ledger.self, from: legacyData)
+    #expect(ledger.accounts.map(\.countsTowardFreeBalance) == [true, false, false, false])
+    let before = ledger.forecast(now: day(0), days: 3, calendar: testCalendar)
+    #expect(before.startingBalance == 10_000)
+    #expect(before.firstShortfall == testCalendar.startOfDay(for: day(1)))
+
+    ledger.accounts[1].countsTowardFreeBalanceOverride = true
+    #expect(!ledger.accounts[1].isSpendable)
+    let after = ledger.forecast(now: day(0), days: 3, calendar: testCalendar)
+    #expect(after.startingBalance == 40_000)
+    #expect(after.firstShortfall == nil)
+    #expect(after.safeDaily == 1_666)
+    #expect(after.endingBalance == 5_000)
+    #expect(after.days[1].accountBalances[bills.id] == 15_000)
+    #expect(after.days[1].overdrawnAccountIDs.contains(everyday.id))
+
+    ledger.accounts[0].countsTowardFreeBalanceOverride = false
+    let restored = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(ledger))
+    #expect(restored == ledger)
+    #expect(restored.accounts[0].isSpendable)
+    #expect(restored.availableBalance(in: restored.balances(through: day(0), calendar: testCalendar)) == 28_000)
+    #expect(restored.forecast(now: day(0), days: 3, calendar: testCalendar).endingBalance == 5_000)
+}
+
 @Test func interestAccrualUsesPreviousClosingBalanceAndCanRepeatSafely() throws {
     var ledger = Ledger()
     let reserve = Account(name: "Резерв", openingBalance: 365_000, annualRate: 10, accruesDaily: true, interestStart: day(0))
@@ -203,6 +239,24 @@ private func day(_ offset: Int) -> Date {
     let forecast = ledger.forecast(now: day(0), days: 7, calendar: testCalendar)
     #expect(forecast.days[4].accountBalances[source.id] == 0)
     #expect(forecast.firstAccountShortfall == nil)
+}
+
+@Test func savingToAnIncludedAccountPreservesTheDailyLimit() throws {
+    let source = Account(name: "Тестовый счёт", openingBalance: 100_000)
+    var reserve = Account(name: "Тестовая копилка", isSpendable: false)
+    reserve.countsTowardFreeBalanceOverride = true
+    let goal = Goal(name: "Тестовая цель", target: 200_000, accountID: reserve.id)
+    let receipt = Entry(kind: .income, title: "Тестовый доход", amount: 50_000, date: day(0), accountID: source.id)
+    var ledger = Ledger()
+    ledger.accounts = [source, reserve]
+    ledger.goals = [goal]
+
+    let before = ledger.forecast(now: day(0), days: 5, adding: receipt, calendar: testCalendar)
+    #expect(ledger.suggestedGoalContribution(for: goal.id, from: receipt, now: day(0), days: 5, calendar: testCalendar)?.amount == 50_000)
+    try ledger.addIncome(receipt, to: goal.id, contribution: 50_000, now: day(0), days: 5, calendar: testCalendar)
+    let after = ledger.forecast(now: day(0), days: 5, calendar: testCalendar)
+    #expect(after.safeDaily == before.safeDaily)
+    #expect(ledger.balances(through: day(0), calendar: testCalendar)[reserve.id] == 50_000)
 }
 
 @Test func goalSharesUseExactKopecksAndSurviveEditingAndRestoring() throws {

@@ -38,10 +38,7 @@ public extension Ledger {
     ) throws -> Ledger? {
         if let baseline {
             guard let remote else { throw LedgerSyncConflict.missingCloudBook }
-            if hasLocalData {
-                return try reconcilingSync(local: local, remote: remote, baseline: baseline)
-            }
-            return remote
+            return try reconcilingSync(local: hasLocalData ? local : baseline, remote: remote, baseline: baseline)
         }
 
         guard let remote else { return hasLocalData ? local : nil }
@@ -50,6 +47,13 @@ public extension Ledger {
     }
 
     static func reconcilingSync(local: Ledger, remote: Ledger, baseline: Ledger) throws -> Ledger {
+        // Older clients omit the field when writing a revised book. Once set, the app always saves an explicit choice.
+        let knownBalanceSettings = baseline.accounts.reduce(into: [UUID: Bool]()) { settings, account in
+            settings[account.id] = account.countsTowardFreeBalanceOverride
+        }
+        let local = local.retainingFreeBalanceSettings(knownBalanceSettings)
+        let remote = remote.retainingFreeBalanceSettings(knownBalanceSettings)
+
         // A single-sided edit cannot introduce a cross-device inconsistency.
         if local == remote || remote == baseline { return local }
         if local == baseline { return remote }
@@ -181,11 +185,27 @@ private func mergeEntry(_ base: Entry?, _ local: Entry?, _ remote: Entry?) -> En
 private func mergeAccount(_ base: Account?, _ local: Account?, _ remote: Account?) -> Account? {
     guard var local, var remote else { return nil }
     let cursor = [local.interestProcessedThrough, remote.interestProcessedThrough].compactMap { $0 }.max()
+    let baselineSetting = base?.countsTowardFreeBalanceOverride
+    let localSetting = local.countsTowardFreeBalanceOverride
+    let remoteSetting = remote.countsTowardFreeBalanceOverride
+    guard localSetting == remoteSetting || localSetting == baselineSetting || remoteSetting == baselineSetting else {
+        return nil
+    }
+    let setting = localSetting == baselineSetting ? remoteSetting : localSetting
+
+    var baseline = base
+    baseline?.interestProcessedThrough = nil
+    baseline?.countsTowardFreeBalanceOverride = nil
     local.interestProcessedThrough = nil
     remote.interestProcessedThrough = nil
-    guard local == remote else { return nil }
-    remote.interestProcessedThrough = cursor
-    return remote
+    local.countsTowardFreeBalanceOverride = nil
+    remote.countsTowardFreeBalanceOverride = nil
+
+    guard local == remote || local == baseline || remote == baseline else { return nil }
+    var merged = remote == baseline ? local : remote
+    merged.interestProcessedThrough = cursor
+    merged.countsTowardFreeBalanceOverride = setting
+    return merged
 }
 
 private func mergeSidebarSettings(
@@ -202,6 +222,17 @@ private func mergeSidebarSettings(
 }
 
 private extension Ledger {
+    func retainingFreeBalanceSettings(_ knownSettings: [UUID: Bool]) -> Ledger {
+        guard !knownSettings.isEmpty else { return self }
+        var ledger = self
+        for index in ledger.accounts.indices where ledger.accounts[index].countsTowardFreeBalanceOverride == nil {
+            if let setting = knownSettings[ledger.accounts[index].id] {
+                ledger.accounts[index].countsTowardFreeBalanceOverride = setting
+            }
+        }
+        return ledger
+    }
+
     func validateCombinedChanges() throws {
         let accountIDs = Set(accounts.map(\.id))
         let categoryIDs = Set(categories.map(\.id))

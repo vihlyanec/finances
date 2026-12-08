@@ -63,18 +63,18 @@ public extension Ledger {
         let forecast = ledger.forecast(now: asOf, days: horizon, calendar: calendar)
         let today = calendar.startOfDay(for: asOf)
         let balances = forecast.startingAccountBalances
-        let spendable = ledger.accounts.filter(\.isSpendable)
-        let reserved = ledger.accounts.lazy.filter { !$0.isSpendable }
+        let includedAccounts = ledger.accounts.filter(\.countsTowardFreeBalance)
+        let reserved = ledger.accounts.lazy.filter { !$0.countsTowardFreeBalance }
             .reduce(0) { $0 + max(0, balances[$1.id, default: 0]) }
-        let spendableBalance = spendable.reduce(0) { $0 + balances[$1.id, default: 0] }
+        let includedBalance = includedAccounts.reduce(0) { $0 + balances[$1.id, default: 0] }
         let entries = ledger.entries.filter { calendar.startOfDay(for: $0.date) <= today }
         let hasFacts = !entries.isEmpty || ledger.accounts.contains { $0.openingBalance != 0 }
             || !ledger.plans.isEmpty || !ledger.goals.isEmpty || !ledger.debts.isEmpty
         let format = AdvisorFormat(calendar: calendar)
         var sections = [
             "Дата расчёта \(format.date(today)). Суммы в российских рублях.",
-            "Расходных счетов \(spendable.count) из \(accounts.count). "
-                + "Остаток на расходных счетах \(format.money(spendableBalance)). "
+            "В свободном остатке учитывается \(includedAccounts.count) из \(accounts.count) счетов. "
+                + "Сумма на этих счетах \(format.money(includedBalance)). "
                 + "Положительные остатки на остальных счетах \(format.money(reserved)). "
                 + "Доступно сейчас с учётом минусов на всех счетах \(format.money(forecast.startingBalance))."
         ]
@@ -156,12 +156,12 @@ private extension Ledger {
         }
         let completed = goals.filter { goalProgress($0, through: today, calendar: format.calendar) >= $0.target }.count
         let target = goals.reduce(0) { $0 + $1.target }
-        let spendableIDs = Set(accounts.lazy.filter(\.isSpendable).map(\.id))
-        let hasSpendableGoal = goals.contains { goal in
-            [goal.accountID, goal.savingsAccountID].compactMap { $0 }.contains(where: spendableIDs.contains)
+        let includedAccountIDs = Set(accounts.lazy.filter(\.countsTowardFreeBalance).map(\.id))
+        let hasIncludedGoal = goals.contains { goal in
+            [goal.accountID, goal.savingsAccountID].compactMap { $0 }.contains(where: includedAccountIDs.contains)
         }
-        let linked = hasSpendableGoal
-            ? " Есть цели, связанные с расходными счетами. Остатки этих счетов входят в расчёт доступной суммы."
+        let linked = hasIncludedGoal
+            ? " Остатки на некоторых счетах, связанных с целями, входят в свободный остаток."
             : ""
         return "Непогашенные долги. К выплате \(format.money(dueToPay)), к получению \(format.money(dueToReceive)). "
             + "Целей \(goals.count), из них достигнуто \(completed). Сумма целей \(format.money(target))." + linked
@@ -170,7 +170,10 @@ private extension Ledger {
     func advisorPurchase(amount: Money, today: Date, forecast: Forecast, horizon: Int, format: AdvisorFormat) -> String {
         let title = "Пробная разовая покупка сегодня на \(format.money(amount))."
         guard amount > 0 else { return "\(title) Сумма должна быть положительной." }
-        let eligible = accounts.filter { $0.isSpendable && forecast.startingAccountBalances[$0.id, default: 0] >= amount }
+        let eligible = accounts.filter { account in
+            account.isSpendable && account.countsTowardFreeBalance
+                && forecast.startingAccountBalances[account.id, default: 0] >= amount
+        }
 
         func headroom(_ account: Account) -> Money {
             let minimum = forecast.days.map { day in
@@ -184,7 +187,7 @@ private extension Ledger {
                 let missing = Decimal(amount) - Decimal(forecast.startingBalance)
                 return "\(title) Доступных сейчас денег не хватает на \(format.money(missing)). Сценарий платежа с одного счёта недоступен."
             }
-            return "\(title) Доступная сумма распределена по нескольким счетам. Для прогноза покупки нужно определить переводы между счетами или разбивку платежа."
+            return "\(title) Сумма доступна по общему остатку. Для сценария оплаты нужно определить переводы между счетами или разбивку платежа."
         }
 
         var candidate = self

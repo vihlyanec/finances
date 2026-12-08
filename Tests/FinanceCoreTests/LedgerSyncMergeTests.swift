@@ -100,6 +100,52 @@ private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
     #expect(merged.plans[1].title == "Уточнённая запись")
 }
 
+@Test func syncKeepsFreeBalanceSettingAlongsideAccountRenameAndInterest() throws {
+    let reserve = Account(name: "Резерв", openingBalance: 365_000, isSpendable: false,
+                          annualRate: 10, accruesDaily: true, interestStart: syncDate)
+    var base = Ledger()
+    base.accounts = [reserve]
+    var local = base
+    local.accounts[0].countsTowardFreeBalanceOverride = true
+    var remote = base
+    remote.accounts[0].name = "Обязательные платежи"
+    let next = syncCalendar.date(byAdding: .day, value: 1, to: syncDate)!
+    remote.accrueInterest(through: next, calendar: syncCalendar)
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    #expect(merged.accounts[0].name == "Обязательные платежи")
+    #expect(merged.accounts[0].countsTowardFreeBalance)
+    #expect(!merged.accounts[0].isSpendable)
+    #expect(merged.entries == remote.entries)
+    var reloaded = merged
+    reloaded.accrueInterest(through: next, calendar: syncCalendar)
+    #expect(reloaded == merged)
+
+    remote.accounts[0].countsTowardFreeBalanceOverride = false
+    #expect(throws: LedgerSyncConflict.overlappingChange(section: "Счета")) {
+        try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
+    }
+}
+
+@Test func syncingEditsFromOlderClientsPreservesTheLastFreeBalanceSetting() throws {
+    var baseline = Ledger()
+    let account = Account(name: "Обязательные платежи", isSpendable: false, countsTowardFreeBalanceOverride: true)
+    baseline.accounts = [account]
+
+    var legacyEdit = baseline
+    legacyEdit.accounts[0].countsTowardFreeBalanceOverride = nil
+    try legacyEdit.add(Entry(kind: .expense, title: "Платёж", amount: 5_000, date: syncDate, accountID: account.id))
+
+    var expected = legacyEdit
+    expected.accounts[0].countsTowardFreeBalanceOverride = true
+    #expect(try Ledger.preparingSync(local: baseline, hasLocalData: true, remote: legacyEdit, baseline: baseline) == expected)
+    #expect(try Ledger.preparingSync(local: Ledger(), hasLocalData: false, remote: legacyEdit, baseline: baseline) == expected)
+    #expect(try Ledger.reconcilingSync(local: legacyEdit, remote: baseline, baseline: baseline) == expected)
+
+    legacyEdit.accounts[0].countsTowardFreeBalanceOverride = false
+    #expect(try Ledger.reconcilingSync(local: baseline, remote: legacyEdit, baseline: baseline) == legacyEdit)
+}
+
 @Test func syncRejectsDivergentEditsToOneOperation() throws {
     var base = Ledger.starter(now: syncDate)
     let entry = Entry(kind: .expense, title: "Такси", amount: 10_000, date: syncDate, accountID: base.accounts[0].id)

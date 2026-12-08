@@ -31,6 +31,11 @@ public struct Forecast: Sendable, Equatable {
 }
 
 public extension Ledger {
+    /// The common pool includes every deficit and only the positive balances selected for planning.
+    func availableBalance(in balances: [UUID: Money]) -> Money {
+        availableBalance(in: balances, excluding: [:])
+    }
+
     func forecast(
         now: Date = Date(),
         days: Int = 30,
@@ -107,10 +112,10 @@ public extension Ledger {
         )
     }
 
-    private func availableBalance(in balances: [UUID: Money], excluding interest: [UUID: Money] = [:]) -> Money {
+    private func availableBalance(in balances: [UUID: Money], excluding interest: [UUID: Money]) -> Money {
         accounts.reduce(into: 0) { total, account in
             let balance = balances[account.id, default: 0] - interest[account.id, default: 0]
-            total += account.isSpendable ? balance : min(0, balance)
+            total += account.countsTowardFreeBalance ? balance : min(0, balance)
         }
     }
 

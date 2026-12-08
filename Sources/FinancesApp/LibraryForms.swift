@@ -143,29 +143,33 @@ struct LibraryForm: View {
     }
 
     private func accountFields(_ account: Account?) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let includedInFreeBalance = Binding {
+            draft.freeBalanceChoice ?? account?.countsTowardFreeBalanceOverride ?? draft.isSpendable
+        } set: { value in
+            draft.freeBalanceChoice = value
+        }
+        return VStack(alignment: .leading, spacing: 9) {
             nameField("Название", placeholder: "Например, Резерв")
             FinanceSegments(
                 selection: $draft.isSpendable,
                 choices: [FinanceOption(true, title: "Для трат"), FinanceOption(false, title: "Копилка")],
                 label: "Назначение"
             )
+            Toggle("Учитывать в свободном остатке", isOn: includedInFreeBalance)
+                .toggleStyle(.switch)
+                .tint(Palette.accent)
+                .help("Включать положительный остаток в прогноз и расчёт лимита трат.")
             if account == nil {
                 amountField("Текущий остаток", value: $draft.amount)
             }
             appearanceField(symbols: ["wallet.bifold", "creditcard", "building.columns", "banknote", "tray.full", "shield", "lock", "suitcase", "gift", "house"])
-            VStack(alignment: .leading, spacing: 8) {
-                FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
-                    Toggle("Начислять проценты ежедневно", isOn: $draft.accruesDaily)
-                        .toggleStyle(.switch)
-                        .tint(Palette.accent)
-                    if !FinanceLayout.isPhone { Spacer() }
-                    amountField("Ставка, % годовых", value: $draft.rate, currency: "%")
-                        .frame(width: FinanceLayout.isPhone ? nil : 132)
-                }
-                Text(draft.isSpendable ? "Остаток счёта входит в безопасный лимит." : "Остаток копилки защищён от повседневных трат.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Palette.muted)
+            FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
+                Toggle("Начислять проценты ежедневно", isOn: $draft.accruesDaily)
+                    .toggleStyle(.switch)
+                    .tint(Palette.accent)
+                if !FinanceLayout.isPhone { Spacer() }
+                amountField("Ставка, % годовых", value: $draft.rate, currency: "%")
+                    .frame(width: FinanceLayout.isPhone ? nil : 132)
             }
         }
     }
@@ -513,6 +517,9 @@ struct LibraryForm: View {
             account.icon = draft.icon
             account.color = draft.color
             account.isSpendable = draft.isSpendable
+            if let choice = draft.freeBalanceChoice {
+                account.countsTowardFreeBalanceOverride = choice
+            }
             account.annualRate = readRate(draft.rate) ?? 0
             account.accruesDaily = draft.accruesDaily
             book.updateAccount(account)
@@ -574,6 +581,7 @@ private struct LibraryDraft {
     var icon = "tag"
     var color = "neutral"
     var isSpendable = true
+    var freeBalanceChoice: Bool?
     var accruesDaily = false
     var hasDueDate = false
     var recordPrincipal = false

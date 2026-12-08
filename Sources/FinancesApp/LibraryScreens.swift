@@ -660,16 +660,23 @@ struct LibraryScreen: View {
     // MARK: Accounts
 
     private var accounts: some View {
-        let spendable = book.accounts.filter(\.isSpendable).reduce(0) { $0 + book.balance(for: $1.id) }
-        let reserved = book.accounts.filter { !$0.isSpendable }.reduce(0) { $0 + book.balance(for: $1.id) }
+        let balances = book.balances()
+        let available = book.availableBalance(in: balances)
+        let totals = book.accounts.reduce(into: (all: Int128.zero, reserved: Int128.zero)) { totals, account in
+            let balance = Int128(balances[account.id, default: 0])
+            totals.all += balance
+            if !account.countsTowardFreeBalance {
+                totals.reserved += max(0, balance)
+            }
+        }
         return VStack(alignment: .leading, spacing: 10) {
             FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 0, alignment: .center) {
                 HStack(spacing: 0) {
-                    accountTotal("Для трат", amount: spendable, tint: Palette.accent)
+                    accountTotal("Свободно", amount: available, tint: Palette.accent)
                     metricDivider
-                    accountTotal("В копилках", amount: reserved, tint: Palette.muted)
+                    accountTotal("Вне лимита", amount: Money(clamping: totals.reserved), tint: Palette.muted)
                     metricDivider
-                    accountTotal("Всего", amount: spendable + reserved, tint: Palette.text)
+                    accountTotal("Всего", amount: Money(clamping: totals.all), tint: Palette.text)
                     if FinanceLayout.isPhone { Spacer(minLength: 0) }
                 }
                 if !FinanceLayout.isPhone { Spacer(minLength: 8) }

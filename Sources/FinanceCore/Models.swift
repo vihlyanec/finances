@@ -34,10 +34,14 @@ public struct Account: Identifiable, Codable, Sendable, Equatable {
     public var icon: String
     public var color: String
     public var isSpendable: Bool
+    public var countsTowardFreeBalanceOverride: Bool?
     public var annualRate: Double
     public var accruesDaily: Bool
     public var interestStart: Date
     var interestProcessedThrough: Date?
+
+    /// Accounts without an explicit setting retain the default for their type.
+    public var countsTowardFreeBalance: Bool { countsTowardFreeBalanceOverride ?? isSpendable }
 
     public init(
         id: UUID = UUID(),
@@ -46,6 +50,7 @@ public struct Account: Identifiable, Codable, Sendable, Equatable {
         icon: String = "wallet.bifold",
         color: String = "neutral",
         isSpendable: Bool = true,
+        countsTowardFreeBalanceOverride: Bool? = nil,
         annualRate: Double = 0,
         accruesDaily: Bool = false,
         interestStart: Date = Date()
@@ -56,6 +61,7 @@ public struct Account: Identifiable, Codable, Sendable, Equatable {
         self.icon = icon
         self.color = color
         self.isSpendable = isSpendable
+        self.countsTowardFreeBalanceOverride = countsTowardFreeBalanceOverride
         self.annualRate = annualRate
         self.accruesDaily = accruesDaily
         self.interestStart = interestStart

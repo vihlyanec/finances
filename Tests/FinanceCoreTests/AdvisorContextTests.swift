@@ -65,9 +65,23 @@ import Testing
     ]
     let today = Date()
     let split = ledger.advisorContext(asOf: today, purchaseAmount: 7_000_000)
-    #expect(split.contains("Доступная сумма распределена по нескольким счетам"))
+    #expect(split.contains("переводы между счетами или разбивку платежа"))
     let tooLarge = normalizeSpace(ledger.advisorContext(asOf: today, purchaseAmount: 9_000_000))
     #expect(tooLarge.contains("Доступных сейчас денег не хватает на 10 000 ₽"))
+}
+
+@Test func advisorCountsOptedInSavingsWithoutUsingThemAsThePaymentAccount() {
+    var spending = Account(name: "Тестовый расходный счёт", openingBalance: 1_000_000)
+    spending.countsTowardFreeBalanceOverride = false
+    var reserve = Account(name: "Тестовая копилка", openingBalance: 900_000, isSpendable: false)
+    reserve.countsTowardFreeBalanceOverride = true
+    var ledger = Ledger()
+    ledger.accounts = [spending, reserve]
+
+    let context = normalizeSpace(ledger.advisorContext(asOf: Date(), purchaseAmount: 500_000))
+    #expect(context.contains("Доступно сейчас с учётом минусов на всех счетах 9 000 ₽"))
+    #expect(context.contains("Сумма доступна по общему остатку"))
+    #expect(!context.contains("Сразу после покупки"))
 }
 
 private func normalizeSpace(_ value: String) -> String {

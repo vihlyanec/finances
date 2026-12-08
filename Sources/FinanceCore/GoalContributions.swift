@@ -102,17 +102,18 @@ public extension Ledger {
         var capacity = upperBound
         // Keep at least 90% of the limit that the same receipt affords before saving.
         let minimumDaily = forecast.safeDaily - forecast.safeDaily / 10
+        let reducesAvailableBalance = source.countsTowardFreeBalance && !account.countsTowardFreeBalance
         let postingDay = calendar.startOfDay(for: entry.date)
         if postingDay <= calendar.startOfDay(for: now) {
             capacity = min(capacity, forecast.startingAccountBalances[source.id, default: 0])
-            if source.isSpendable {
+            if reducesAvailableBalance {
                 capacity = min(capacity, forecast.startingBalance - minimumDaily)
             }
         }
         for (index, day) in forecast.days.enumerated() where day.date >= postingDay {
             let sourceBalance = day.accountBalances[source.id, default: 0] - day.projectedInterest[source.id, default: 0]
             capacity = min(capacity, sourceBalance)
-            if source.isSpendable {
+            if reducesAvailableBalance {
                 let plannedSpending = minimumDaily * Money(index + 1)
                 capacity = min(capacity, day.availableBeforeInterest - plannedSpending)
             }
