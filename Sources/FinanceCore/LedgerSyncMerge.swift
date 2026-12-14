@@ -47,12 +47,20 @@ public extension Ledger {
     }
 
     static func reconcilingSync(local: Ledger, remote: Ledger, baseline: Ledger) throws -> Ledger {
-        // Older clients omit the field when writing a revised book. Once set, the app always saves an explicit choice.
+        // Older clients omit these fields when writing a revised book.
         let knownBalanceSettings = baseline.accounts.reduce(into: [UUID: Bool]()) { settings, account in
             settings[account.id] = account.countsTowardFreeBalanceOverride
         }
-        let local = local.retainingFreeBalanceSettings(knownBalanceSettings)
-        let remote = remote.retainingFreeBalanceSettings(knownBalanceSettings)
+        let knownArchiveStatuses = baseline.accounts.reduce(into: [UUID: Bool]()) { statuses, account in
+            statuses[account.id] = account.archiveStatus
+        }
+        let knownPlanDeletions = baseline.plans.reduce(into: [UUID: [Date]]()) { deletions, plan in
+            deletions[plan.id] = plan.deletedDates
+        }
+        let local = local.retainingAccountSettings(balance: knownBalanceSettings, archive: knownArchiveStatuses)
+            .retainingPlanDeletions(knownPlanDeletions)
+        let remote = remote.retainingAccountSettings(balance: knownBalanceSettings, archive: knownArchiveStatuses)
+            .retainingPlanDeletions(knownPlanDeletions)
 
         // A single-sided edit cannot introduce a cross-device inconsistency.
         if local == remote || remote == baseline { return local }
@@ -64,10 +72,15 @@ public extension Ledger {
                                            preserveSecondaryInsertions: true)
         merged.categories = try mergeRecords(baseline.categories, local.categories, remote.categories,
                                              section: "Категории", key: \.id)
-        merged.entries = try mergeRecords(baseline.entries, local.entries, remote.entries,
-                                          section: "Операции", key: LedgerEntrySyncKey.init, resolve: mergeEntry)
         merged.plans = try mergeRecords(baseline.plans, local.plans, remote.plans,
-                                        section: "План-факт", key: \.id)
+                                        section: "План-факт", key: \.id, resolve: mergePlan)
+        let removedPlans = Set(baseline.plans.map(\.id)).subtracting(merged.plans.map(\.id))
+        merged.entries = try mergeRecords(
+            baseline.entriesWithoutPlanLinks(to: removedPlans),
+            local.entriesWithoutPlanLinks(to: removedPlans),
+            remote.entriesWithoutPlanLinks(to: removedPlans),
+            section: "Операции", key: LedgerEntrySyncKey.init, resolve: mergeEntry
+        )
         merged.goals = try mergeRecords(baseline.goals, local.goals, remote.goals,
                                         section: "Цели", key: \.id)
         merged.debts = try mergeRecords(baseline.debts, local.debts, remote.debts,
@@ -182,6 +195,20 @@ private func mergeEntry(_ base: Entry?, _ local: Entry?, _ remote: Entry?) -> En
     return remote
 }
 
+private func mergePlan(_ base: Plan?, _ local: Plan?, _ remote: Plan?) -> Plan? {
+    guard var local, var remote else { return nil }
+    let deletions = Set(local.deletedDates ?? []).union(remote.deletedDates ?? []).sorted()
+    var baseline = base
+    baseline?.deletedDates = nil
+    local.deletedDates = nil
+    remote.deletedDates = nil
+
+    guard local == remote || local == baseline || remote == baseline else { return nil }
+    var merged = remote == baseline ? local : remote
+    merged.deletedDates = deletions.isEmpty ? nil : deletions
+    return merged
+}
+
 private func mergeAccount(_ base: Account?, _ local: Account?, _ remote: Account?) -> Account? {
     guard var local, var remote else { return nil }
     let cursor = [local.interestProcessedThrough, remote.interestProcessedThrough].compactMap { $0 }.max()
@@ -192,19 +219,30 @@ private func mergeAccount(_ base: Account?, _ local: Account?, _ remote: Account
         return nil
     }
     let setting = localSetting == baselineSetting ? remoteSetting : localSetting
+    let baselineArchive = base?.archiveStatus
+    let localArchive = local.archiveStatus
+    let remoteArchive = remote.archiveStatus
+    guard localArchive == remoteArchive || localArchive == baselineArchive || remoteArchive == baselineArchive else {
+        return nil
+    }
+    let archive = localArchive == baselineArchive ? remoteArchive : localArchive
 
     var baseline = base
     baseline?.interestProcessedThrough = nil
     baseline?.countsTowardFreeBalanceOverride = nil
+    baseline?.archiveStatus = nil
     local.interestProcessedThrough = nil
     remote.interestProcessedThrough = nil
     local.countsTowardFreeBalanceOverride = nil
     remote.countsTowardFreeBalanceOverride = nil
+    local.archiveStatus = nil
+    remote.archiveStatus = nil
 
     guard local == remote || local == baseline || remote == baseline else { return nil }
     var merged = remote == baseline ? local : remote
     merged.interestProcessedThrough = cursor
     merged.countsTowardFreeBalanceOverride = setting
+    merged.archiveStatus = archive
     return merged
 }
 
@@ -222,12 +260,27 @@ private func mergeSidebarSettings(
 }
 
 private extension Ledger {
-    func retainingFreeBalanceSettings(_ knownSettings: [UUID: Bool]) -> Ledger {
-        guard !knownSettings.isEmpty else { return self }
+    func retainingPlanDeletions(_ knownDeletions: [UUID: [Date]]) -> Ledger {
+        guard !knownDeletions.isEmpty else { return self }
         var ledger = self
-        for index in ledger.accounts.indices where ledger.accounts[index].countsTowardFreeBalanceOverride == nil {
-            if let setting = knownSettings[ledger.accounts[index].id] {
-                ledger.accounts[index].countsTowardFreeBalanceOverride = setting
+        for index in ledger.plans.indices {
+            guard let dates = knownDeletions[ledger.plans[index].id] else { continue }
+            let deletions = Set(ledger.plans[index].deletedDates ?? []).union(dates)
+            ledger.plans[index].deletedDates = deletions.isEmpty ? nil : deletions.sorted()
+        }
+        return ledger
+    }
+
+    func retainingAccountSettings(balance: [UUID: Bool], archive: [UUID: Bool]) -> Ledger {
+        guard !balance.isEmpty || !archive.isEmpty else { return self }
+        var ledger = self
+        for index in ledger.accounts.indices {
+            let id = ledger.accounts[index].id
+            if ledger.accounts[index].countsTowardFreeBalanceOverride == nil {
+                ledger.accounts[index].countsTowardFreeBalanceOverride = balance[id]
+            }
+            if ledger.accounts[index].archiveStatus == nil {
+                ledger.accounts[index].archiveStatus = archive[id]
             }
         }
         return ledger

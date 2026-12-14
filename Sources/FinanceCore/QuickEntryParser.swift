@@ -19,9 +19,14 @@ public struct QuickEntryParseResult: Equatable, Sendable {
 
     fileprivate let segments: [QuickEntrySegment]
 
-    public func removingCommand(_ command: QuickEntryCommand) -> String {
-        segments.filter { $0.command != command }.map(\.text).joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    public func removingCommand(_ command: QuickEntryCommand, preservingTrailingSpace: Bool = false) -> String {
+        let remainder = segments.filter { $0.command != command }.map(\.text).joined()
+        let trimmed = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if preservingTrailingSpace, !trimmed.isEmpty,
+           segments.last?.command == command || remainder.last?.isWhitespace == true {
+            return trimmed + " "
+        }
+        return trimmed
     }
 }
 
@@ -65,7 +70,9 @@ public enum QuickEntryParser {
             let item = tokens[index]
             var ranges = chosenTypes[index].map(\.range) + item.dates.map(\.range)
             if finalize, let amount = item.implicitAmount { ranges.append(amount.range) }
-            return QuickEntrySegment(command: segment.command, value: removing(ranges, from: segment.value))
+            let amountRange = item.implicitAmount?.range ?? item.explicitAmountPrefix
+            let value = removing(ranges, from: segment.value, preservingSeparatorAfter: finalize ? nil : amountRange)
+            return QuickEntrySegment(command: segment.command, value: value)
         }
 
         let body = segments[0].value
@@ -126,6 +133,7 @@ public enum QuickEntryParser {
         let types: [(kind: EntryKind, range: NSRange)]
         let dates: [DateCandidate]
         let implicitAmount: (amount: Money, range: NSRange)?
+        let explicitAmountPrefix: NSRange?
     }
 
     private static func analyze(
@@ -149,7 +157,12 @@ public enum QuickEntryParser {
                 source.substring(to: match.range.location).allSatisfy(\.isWhitespace) ? match.range : nil
             }
             : nil
-        let candidates = dates(in: text, now: now, calendar: calendar).filter { candidate in
+        let scannedDates = dates(in: text, now: now, calendar: calendar)
+        // After a category marker, a standalone date can be the whole category name.
+        let isCategoryName = segment.command == .category && scannedDates.contains { candidate in
+            source.substring(with: candidate.range) == segment.query
+        }
+        let candidates = isCategoryName ? [] : scannedDates.filter { candidate in
             amountPrefix.map { NSIntersectionRange($0, candidate.range).length == 0 } ?? true
         }
         let completed = candidates.filter {
@@ -162,7 +175,10 @@ public enum QuickEntryParser {
             return (value, match.range, match.range(at: 2).location != NSNotFound)
         } : []
         let implicit = amounts.last(where: \.currency) ?? amounts.last
-        return SegmentTokens(types: types, dates: completed, implicitAmount: implicit.map { ($0.amount, $0.range) })
+        return SegmentTokens(
+            types: types, dates: completed, implicitAmount: implicit.map { ($0.amount, $0.range) },
+            explicitAmountPrefix: amountPrefix
+        )
     }
 
     private static func explicitAmount(_ text: String) -> Money? {
@@ -261,7 +277,9 @@ public enum QuickEntryParser {
         return !sumOverflow && amount > 0 ? amount : nil
     }
 
-    private static func removing(_ ranges: [NSRange], from text: String) -> String {
+    private static func removing(
+        _ ranges: [NSRange], from text: String, preservingSeparatorAfter amountRange: NSRange? = nil
+    ) -> String {
         guard !ranges.isEmpty else { return text }
         let remainder = NSMutableString(string: text)
         let spaces = CharacterSet.whitespaces
@@ -284,6 +302,8 @@ public enum QuickEntryParser {
             while start > 0 && isSpace(at: start - 1) { start -= 1 }
             if start == 0 {
                 while end < remainder.length && isSpace(at: end) { end += 1 }
+            } else if end == remainder.length, let amountRange, start == NSMaxRange(amountRange) {
+                start = range.location
             }
             remainder.deleteCharacters(in: NSRange(location: start, length: end - start))
         }

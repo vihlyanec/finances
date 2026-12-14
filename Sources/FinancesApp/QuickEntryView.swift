@@ -28,10 +28,14 @@ struct QuickEntryView: View {
     }
 
     private struct Suggestion: Identifiable {
+        static let newCategoryID = UUID()
+
         let id: UUID
         let name: String
         let icon: String
         let tint: Color
+
+        var createsCategory: Bool { id == Self.newCategoryID }
     }
 
     private struct AllocationRow: Identifiable, Equatable {
@@ -216,7 +220,7 @@ struct QuickEntryView: View {
                 get: { selectedCategoryID(for: parsed) },
                 set: { selected in
                     category = .explicit(selected)
-                    if parsed.categoryQuery != nil { text = parsed.removingCommand(.category) }
+                    if parsed.categoryQuery != nil { text = parsed.removingCommand(.category, preservingTrailingSpace: true) }
                     error = nil
                     inputFocused = true
                 }
@@ -251,7 +255,7 @@ struct QuickEntryView: View {
     }
 
     private func suggestions(for command: QuickEntryCommand, parsed: QuickEntryParseResult) -> some View {
-        let matches = matchingSuggestions(for: command, parsed: parsed)
+        let matches = pickerSuggestions(for: command, parsed: parsed)
         let selected = activeSuggestion(in: matches)
         return ScrollViewReader { proxy in
             ScrollView {
@@ -271,7 +275,8 @@ struct QuickEntryView: View {
                                     .foregroundStyle(option.tint)
                                     .frame(width: 21)
                                     .accessibilityHidden(true)
-                                Text(option.name).lineLimit(1)
+                                Text(option.createsCategory ? "Создать «\(option.name)»" : option.name)
+                                    .lineLimit(1)
                                 Spacer(minLength: 0)
                             }
                             .font(.system(size: 12, weight: option.id == selected?.id ? .semibold : .medium))
@@ -463,7 +468,7 @@ struct QuickEntryView: View {
         }
     }
 
-    private var accounts: [Account] { store.book.accounts }
+    private var accounts: [Account] { store.book.activeAccounts }
     private var isDebt: Bool { kind == .debtIn }
     private var supportsCategory: Bool { kind == .income || kind == .expense }
     private var isPlanned: Bool {
@@ -483,7 +488,13 @@ struct QuickEntryView: View {
         switch parsed.activeCommand {
         case .category: .category
         case .account: .account
-        default: nil
+        default:
+            if supportsCategory, let name = parsed.categoryQuery, !name.isEmpty,
+               !categories.contains(where: { equals($0.name, name) }) {
+                .category
+            } else {
+                nil
+            }
         }
     }
 
@@ -537,6 +548,18 @@ struct QuickEntryView: View {
         return options.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
 
+    private func pickerSuggestions(for command: QuickEntryCommand, parsed: QuickEntryParseResult) -> [Suggestion] {
+        let matches = matchingSuggestions(for: command, parsed: parsed)
+        guard command == .category, supportsCategory,
+              let name = parsed.categoryQuery, !name.isEmpty else { return matches }
+        if let exact = matches.first(where: { equals($0.name, name) }) {
+            return [exact] + matches.filter { $0.id != exact.id }
+        }
+
+        let create = Suggestion(id: Suggestion.newCategoryID, name: name, icon: "plus.circle", tint: Palette.accent)
+        return [create] + matches
+    }
+
     private func resolvedSuggestion(for command: QuickEntryCommand, parsed: QuickEntryParseResult) -> Suggestion? {
         guard let query = query(for: command, parsed: parsed), !query.isEmpty else { return nil }
         let matches = matchingSuggestions(for: command, parsed: parsed)
@@ -548,13 +571,13 @@ struct QuickEntryView: View {
     }
 
     private func activeSuggestion(in matches: [Suggestion]) -> Suggestion? {
-        matches.first { $0.id == highlightedSuggestion } ?? matches.first
+        matches.first { $0.id == highlightedSuggestion } ?? matches.first { !$0.createsCategory } ?? matches.first
     }
 
     private func moveSelection(_ offset: Int) -> KeyPress.Result {
         let parsed = QuickEntryParser.parse(text)
         guard let command = pickerCommand(for: parsed) else { return .ignored }
-        let matches = matchingSuggestions(for: command, parsed: parsed)
+        let matches = pickerSuggestions(for: command, parsed: parsed)
         guard let active = activeSuggestion(in: matches),
               let index = matches.firstIndex(where: { $0.id == active.id }) else { return .handled }
         highlightedSuggestion = matches[(index + offset + matches.count) % matches.count].id
@@ -564,8 +587,12 @@ struct QuickEntryView: View {
     private func chooseSuggestion(_ value: Suggestion, for command: QuickEntryCommand, parsed: QuickEntryParseResult) {
         switch command {
         case .category:
+            if value.createsCategory {
+                createCategory(named: value.name, parsed: parsed)
+                return
+            }
             category = .explicit(value.id)
-            text = parsed.removingCommand(.category)
+            text = parsed.removingCommand(.category, preservingTrailingSpace: true)
         case .account:
             selectAccount(value.id, parsed: parsed)
         case .amount:
@@ -578,14 +605,34 @@ struct QuickEntryView: View {
     private func selectAccount(_ selected: UUID?, parsed: QuickEntryParseResult) {
         accountID = selected
         if selected == destinationID { destinationID = nil }
-        if parsed.accountQuery != nil { text = parsed.removingCommand(.account) }
+        if parsed.accountQuery != nil { text = parsed.removingCommand(.account, preservingTrailingSpace: true) }
         error = nil
         inputFocused = true
     }
 
+    private func createCategory(named name: String, parsed: QuickEntryParseResult) {
+        applyMetadata(parsed)
+        guard let categoryKind = CategoryKind(rawValue: kind.rawValue) else { return }
+        let existing = categories.first { equals($0.name, name) }
+        let selected = existing ?? FinanceCore.Category(name: name, kind: categoryKind, icon: "🏷️", color: "neutral")
+
+        do {
+            if existing == nil {
+                try store.commitChanges { $0.categories.append(selected) }
+            }
+            category = .explicit(selected.id)
+            text = parsed.removingCommand(.category, preservingTrailingSpace: true)
+            error = nil
+            inputFocused = true
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func sourceID(for parsed: QuickEntryParseResult) -> UUID? {
         resolvedSuggestion(for: .account, parsed: parsed)?.id
-            ?? accountID ?? accounts.first(where: \.isSpendable)?.id ?? accounts.first?.id
+            ?? accounts.first(where: { $0.id == accountID })?.id
+            ?? accounts.first(where: \.isSpendable)?.id ?? accounts.first?.id
     }
 
     private func selectedCategoryID(for parsed: QuickEntryParseResult) -> UUID? {
@@ -640,7 +687,7 @@ struct QuickEntryView: View {
         updateRecognizedText(parsed.text)
 
         if let command = pickerCommand(for: parsed) {
-            if let selected = activeSuggestion(in: matchingSuggestions(for: command, parsed: parsed)) {
+            if let selected = activeSuggestion(in: pickerSuggestions(for: command, parsed: parsed)) {
                 chooseSuggestion(selected, for: command, parsed: parsed)
             } else {
                 error = command == .account ? "Выберите счёт после /." : "Выберите категорию после !."
@@ -687,7 +734,7 @@ struct QuickEntryView: View {
     private func cancelOrDismissPicker() {
         let parsed = QuickEntryParser.parse(text)
         if let command = pickerCommand(for: parsed) {
-            text = parsed.removingCommand(command)
+            text = parsed.removingCommand(command, preservingTrailingSpace: true)
             inputFocused = true
         } else {
             onClose()

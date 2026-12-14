@@ -31,7 +31,7 @@ public extension Ledger {
         for plan in plans {
             let lastDueDate = plan.recurrence == nil ? last : recurringEnd
             for due in plan.scheduledDates(from: first, through: lastDueDate, calendar: calendar) {
-                guard !plan.isSkipped(on: due, calendar: calendar) else { continue }
+                guard !plan.isExcluded(on: due, calendar: calendar) else { continue }
                 let occurrence = PlanOccurrence.ID(planID: plan.id, date: due)
                 let remaining = plan.amount - actuals[occurrence, default: 0]
                 guard remaining > 0 else { continue }

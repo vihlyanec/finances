@@ -322,7 +322,7 @@ struct LibraryForm: View {
         fieldWrap(title) {
             FinanceSelect(
                 selection: $draft.accountID,
-                choices: [FinanceOption(nil as UUID?, title: noAccount)] + store.book.accounts.map {
+                choices: [FinanceOption(nil as UUID?, title: noAccount)] + store.book.selectableAccounts(including: draft.accountID).map {
                     FinanceOption(Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color))
                 },
                 placeholder: noAccount,
@@ -511,8 +511,15 @@ struct LibraryForm: View {
         let note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
         switch sheet {
         case .account(let original):
-            var account = original.flatMap { value in book.accounts.first { $0.id == value.id } }
-                ?? Account(name: draft.cleanedName, openingBalance: readMoney(draft.amount, allowNegative: true) ?? 0)
+            var account: Account
+            if let original {
+                guard let existing = book.activeAccounts.first(where: { $0.id == original.id }) else {
+                    throw AccountRemovalError.changed
+                }
+                account = existing
+            } else {
+                account = Account(name: draft.cleanedName, openingBalance: readMoney(draft.amount, allowNegative: true) ?? 0)
+            }
             account.name = draft.cleanedName
             account.icon = draft.icon
             account.color = draft.color
@@ -524,6 +531,7 @@ struct LibraryForm: View {
             account.accruesDaily = draft.accruesDaily
             book.updateAccount(account)
         case .reconcile(let account):
+            guard book.activeAccounts.contains(where: { $0.id == account.id }) else { throw AccountRemovalError.changed }
             guard let amount = readMoney(draft.amount, allowNegative: true) else { throw LedgerError.amount }
             book.accrueInterest()
             if book.balance(for: account.id) != amount && book.reconcile(accountID: account.id, balance: amount, note: note) == nil {
@@ -625,7 +633,7 @@ private struct LibraryDraft {
             dueDate = debt?.dueDate ?? dueDate
         case .debtPayment(let debt):
             amount = moneyInput(book.remaining(for: debt))
-            accountID = debt.accountID ?? book.accounts.first(where: \.isSpendable)?.id
+            accountID = debt.accountID ?? book.activeAccounts.first(where: \.isSpendable)?.id
         case .category(let category):
             name = category?.name ?? ""
             kind = category?.kind ?? .expense

@@ -211,10 +211,30 @@ struct ChatGPTResponses: Sendable {
         }
         let requestID = http.value(forHTTPHeaderField: "x-request-id")
         let mediaType = http.mimeType?.lowercased()
+        var iterator = bytes.makeAsyncIterator()
+        var prefix = Data()
+        let transport: AnswerTransport
         if mediaType == "application/json" || mediaType?.hasSuffix("+json") == true {
+            transport = .json
+        } else if mediaType == "text/event-stream" {
+            transport = .events
+        } else if mediaType != "text/html", mediaType != "application/xhtml+xml",
+                  let inferred = try await inferTransport(from: &iterator, prefix: &prefix) {
+            transport = inferred
+        } else {
+            throw ChatGPTResponsesError.unexpectedAnswerTransport(requestID: requestID)
+        }
+
+        var buffered = prefix.makeIterator()
+        func nextByte() async throws -> UInt8? {
+            if let byte = buffered.next() { return byte }
+            return try await iterator.next()
+        }
+
+        if transport == .json {
             var data = Data()
             let limit = 8 * 1024 * 1024
-            for try await byte in bytes {
+            while let byte = try await nextByte() {
                 guard data.count < limit else {
                     throw ChatGPTResponsesError.invalidAnswerFormat(requestID: requestID)
                 }
@@ -225,14 +245,11 @@ struct ChatGPTResponses: Sendable {
             await onUpdate(text)
             return text
         }
-        guard mediaType == "text/event-stream" else {
-            throw ChatGPTResponsesError.unexpectedAnswerTransport(requestID: requestID)
-        }
 
         var text = ""
         var stream = EventStream()
         let decoder = JSONDecoder()
-        for try await byte in bytes {
+        while let byte = try await nextByte() {
             guard let frame = stream.append(byte) else { continue }
             if frame.data == Data("[DONE]".utf8) { break }
             if frame.data.allSatisfy({ $0 == 9 || $0 == 10 || $0 == 13 || $0 == 32 })
@@ -266,6 +283,29 @@ struct ChatGPTResponses: Sendable {
         }
         try Task.checkCancellation()
         throw ChatGPTResponsesError.interrupted
+    }
+
+    private enum AnswerTransport { case json, events }
+
+    private static func inferTransport<Iterator: AsyncIteratorProtocol>(
+        from iterator: inout Iterator, prefix: inout Data
+    ) async throws -> AnswerTransport? where Iterator.Element == UInt8 {
+        let markers = [":", "data:", "event:", "id:", "retry:"].map { Array($0.utf8) }
+        let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF]
+        // Keep the bytes already read so the streamer still sees the first event.
+        for _ in 0..<4_096 {
+            try Task.checkCancellation()
+            guard let byte = try await iterator.next() else { return nil }
+            prefix.append(byte)
+            if prefix.count < utf8BOM.count, utf8BOM.starts(with: prefix) { continue }
+            let body = prefix.starts(with: utf8BOM) ? prefix.dropFirst(utf8BOM.count) : prefix[...]
+            let start = body.drop(while: { $0 == 9 || $0 == 10 || $0 == 13 || $0 == 32 })
+            guard let first = start.first else { continue }
+            if first == 0x7B { return .json }
+            if markers.contains(where: { start.starts(with: $0) }) { return .events }
+            guard markers.contains(where: { $0.starts(with: start) }) else { return nil }
+        }
+        return nil
     }
 
     private static func completedJSONAnswer(_ data: Data, requestID: String?) throws -> String {

@@ -170,7 +170,7 @@ private extension Ledger {
     func advisorPurchase(amount: Money, today: Date, forecast: Forecast, horizon: Int, format: AdvisorFormat) -> String {
         let title = "Пробная разовая покупка сегодня на \(format.money(amount))."
         guard amount > 0 else { return "\(title) Сумма должна быть положительной." }
-        let eligible = accounts.filter { account in
+        let eligible = activeAccounts.filter { account in
             account.isSpendable && account.countsTowardFreeBalance
                 && forecast.startingAccountBalances[account.id, default: 0] >= amount
         }

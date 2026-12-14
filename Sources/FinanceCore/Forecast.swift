@@ -68,7 +68,7 @@ public extension Ledger {
             var expense: Money = 0
 
             if offset > 0 {
-                for account in ledger.accounts where account.accruesDaily {
+                for account in ledger.accounts where account.accruesDaily && !account.isArchived {
                     let start = calendar.startOfDay(for: account.interestStart)
                     guard date > start else { continue }
                     let interest = Ledger.dailyInterest(on: balances[account.id, default: 0], annualRate: account.annualRate)
@@ -151,7 +151,7 @@ public extension Ledger {
                 }
             }
 
-            for due in dueDates where !plan.isSkipped(on: due, calendar: calendar) {
+            for due in dueDates where !plan.isExcluded(on: due, calendar: calendar) {
                 let occurrence = PlanOccurrence.ID(planID: plan.id, date: due)
                 let remaining = plan.amount - fulfilled[occurrence, default: 0]
                 guard remaining > 0 else { continue }

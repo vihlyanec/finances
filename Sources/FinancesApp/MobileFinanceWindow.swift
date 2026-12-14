@@ -220,8 +220,9 @@ struct MobileFinanceWindow: View {
 
     private var accountSummary: some View {
         let book = store.book
-        let settings = book.accountSidebarSettings?.normalized(for: book.accounts) ?? AccountSidebarSettings()
-        let shown = settings.visibleAccounts(in: book.accounts)
+        let active = book.activeAccounts
+        let settings = book.accountSidebarSettings?.normalized(for: active) ?? AccountSidebarSettings()
+        let shown = settings.visibleAccounts(in: active)
         let balances = book.balances(through: store.today)
         return FinanceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 6) {

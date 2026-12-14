@@ -63,13 +63,16 @@ public struct Ledger: Codable, Sendable, Equatable {
     }
 
     public mutating func moveAccount(_ id: UUID, up: Bool) {
-        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let visible = accounts.indices.filter { !accounts[$0].isArchived }
+        guard let index = visible.firstIndex(where: { accounts[$0].id == id }) else { return }
         let destination = up ? index - 1 : index + 1
-        guard accounts.indices.contains(destination) else { return }
-        accounts.swapAt(index, destination)
+        guard visible.indices.contains(destination) else { return }
+        accounts.swapAt(visible[index], visible[destination])
     }
 
     public mutating func add(_ entry: Entry, calendar: Calendar = .current) throws {
+        let existingIndex = entries.firstIndex { $0.id == entry.id }
+        try validateActiveAccounts(entry.linkedAccountIDs, preserving: existingIndex.map { entries[$0].linkedAccountIDs } ?? [])
         if entry.kind == .adjustment {
             guard entry.amount != 0 && entry.amount.magnitude <= UInt64(Self.maxAmount) else {
                 throw LedgerError.amount
@@ -133,7 +136,7 @@ public struct Ledger: Codable, Sendable, Equatable {
             throw LedgerError.debt
         }
 
-        if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+        if let index = existingIndex {
             entries[index] = entry
         } else {
             entries.append(entry)
@@ -141,6 +144,8 @@ public struct Ledger: Codable, Sendable, Equatable {
     }
 
     public mutating func add(_ plan: Plan, calendar: Calendar = .current) throws {
+        let existingIndex = plans.firstIndex { $0.id == plan.id }
+        try validateActiveAccounts(plan.linkedAccountIDs, preserving: existingIndex.map { plans[$0].linkedAccountIDs } ?? [])
         guard Self.validAmount(plan.amount) else { throw LedgerError.amount }
         try validateCommon(title: plan.title, accountID: plan.accountID, allocations: plan.allocations)
         if let categoryID = plan.categoryID,
@@ -154,7 +159,7 @@ public struct Ledger: Codable, Sendable, Equatable {
             throw LedgerError.plan
         }
 
-        if let index = plans.firstIndex(where: { $0.id == plan.id }) {
+        if let index = existingIndex {
             if plans[index].recurrence == nil && plan.recurrence != nil {
                 let oldDueDate = calendar.startOfDay(for: plans[index].date)
                 for entryIndex in entries.indices where entries[entryIndex].planID == plan.id
@@ -163,6 +168,7 @@ public struct Ledger: Codable, Sendable, Equatable {
                 }
             }
             var updated = plan
+            updated.deletedDates = plans[index].deletedDates
             let skips = plans[index].skippedDates ?? []
             if plans[index].date == updated.date && plans[index].recurrence == updated.recurrence {
                 updated.skippedDates = plans[index].skippedDates
@@ -179,6 +185,35 @@ public struct Ledger: Codable, Sendable, Equatable {
         }
     }
 
+    /// Removes a plan while keeping the recorded operations it previously tracked.
+    public mutating func deletePlan(_ id: UUID) {
+        plans.removeAll { $0.id == id }
+        entries = entriesWithoutPlanLinks(to: [id])
+    }
+
+    /// Removes one date from a repeating plan without changing its rule or recorded operations.
+    public mutating func deletePlanOccurrence(_ occurrence: PlanOccurrence, calendar: Calendar = .current) throws {
+        let day = calendar.startOfDay(for: occurrence.date)
+        guard let index = plans.firstIndex(where: { $0.id == occurrence.plan.id }),
+              plans[index].recurrence != nil,
+              !plans[index].scheduledDates(from: day, through: day, calendar: calendar).isEmpty else {
+            throw LedgerError.planOccurrence
+        }
+        guard !plans[index].isDeleted(on: day, calendar: calendar) else { return }
+        plans[index].deletedDates = ((plans[index].deletedDates ?? []) + [day]).sorted()
+    }
+
+    func entriesWithoutPlanLinks(to removedPlans: Set<UUID>) -> [Entry] {
+        guard !removedPlans.isEmpty else { return entries }
+        return entries.map { entry in
+            guard let id = entry.planID, removedPlans.contains(id) else { return entry }
+            var unlinked = entry
+            unlinked.planID = nil
+            unlinked.planOccurrenceDate = nil
+            return unlinked
+        }
+    }
+
     public mutating func setPlanOccurrenceSkipped(
         _ occurrence: PlanOccurrence,
         skipped: Bool,
@@ -189,6 +224,8 @@ public struct Ledger: Codable, Sendable, Equatable {
               !plans[index].scheduledDates(from: day, through: day, calendar: calendar).isEmpty else {
             throw LedgerError.planOccurrence
         }
+
+        guard !plans[index].isDeleted(on: day, calendar: calendar) else { throw LedgerError.deletedPlanOccurrence }
 
         let current = PlanOccurrence(plan: plans[index], date: day, calendar: calendar)
         guard current.isSkipped != skipped else { return }
@@ -212,7 +249,7 @@ public struct Ledger: Codable, Sendable, Equatable {
         date: Date = Date(),
         note: String = ""
     ) -> Entry? {
-        guard accounts.contains(where: { $0.id == accountID }) else { return nil }
+        guard activeAccounts.contains(where: { $0.id == accountID }) else { return nil }
         accrueInterest(through: date)
         let (difference, overflow) = targetBalance.subtractingReportingOverflow(balance(for: accountID, through: date))
         guard !overflow && difference != 0 else { return nil }
@@ -233,7 +270,7 @@ public struct Ledger: Codable, Sendable, Equatable {
         let dailyEntries = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.date) }
         for index in accounts.indices {
             let account = accounts[index]
-            guard account.accruesDaily, account.annualRate.isFinite, account.annualRate > 0 else { continue }
+            guard !account.isArchived, account.accruesDaily, account.annualRate.isFinite, account.annualRate > 0 else { continue }
             let start = calendar.startOfDay(for: account.interestStart)
             let lastPosting = entries.lazy.filter { $0.kind == .interest && $0.accountID == account.id }
                 .map { calendar.startOfDay(for: $0.date) }
@@ -300,12 +337,15 @@ public struct Ledger: Codable, Sendable, Equatable {
         }
         if entry.planOccurrenceDate == nil && plan.recurrence != nil { throw LedgerError.planOccurrence }
         let day = calendar.startOfDay(for: entry.planOccurrenceDate ?? plan.date)
-        if plan.isSkipped(on: day, calendar: calendar) {
+        if plan.isExcluded(on: day, calendar: calendar) {
             let retainsLink = entries.contains {
                 $0.id == entry.id && $0.planID == planID &&
                     calendar.isDate($0.planOccurrenceDate ?? plan.date, inSameDayAs: day)
             }
-            guard retainsLink else { throw LedgerError.skippedPlanOccurrence }
+            guard retainsLink else {
+                if plan.isDeleted(on: day, calendar: calendar) { throw LedgerError.deletedPlanOccurrence }
+                throw LedgerError.skippedPlanOccurrence
+            }
         }
 
         if !plan.scheduledDates(from: day, through: day, calendar: calendar).isEmpty { return }
@@ -343,6 +383,7 @@ public struct Ledger: Codable, Sendable, Equatable {
 public enum LedgerError: LocalizedError {
     case amount, title, account, transfer, category, allocation, plan, planOccurrence
     case completedPlanOccurrence, skippedPlanOccurrence, debt, repayment, goal, goalContribution
+    case deletedPlanOccurrence
 
     public var errorDescription: String? {
         switch self {
@@ -356,6 +397,7 @@ public enum LedgerError: LocalizedError {
         case .planOccurrence: "Выберите конкретную дату из расписания плана."
         case .completedPlanOccurrence: "Этот план уже выполнен."
         case .skippedPlanOccurrence: "Восстановите пропущенный план, чтобы записать факт."
+        case .deletedPlanOccurrence: "Этот повтор плана удалён."
         case .debt: "Свяжите операцию с существующим долгом."
         case .repayment: "Сумма погашения превышает остаток долга."
         case .goal: "Выберите существующую цель."

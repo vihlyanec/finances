@@ -27,8 +27,8 @@ public struct PlanOccurrence: Identifiable, Equatable, Sendable {
     init(plan: Plan, date: Date, isScheduled: Bool, calendar: Calendar) {
         self.plan = plan
         self.date = calendar.startOfDay(for: date)
-        self.isScheduled = isScheduled
-        self.isSkipped = isScheduled && plan.isSkipped(on: date, calendar: calendar)
+        self.isScheduled = isScheduled && !plan.isDeleted(on: date, calendar: calendar)
+        self.isSkipped = self.isScheduled && plan.isSkipped(on: date, calendar: calendar)
     }
 }
 
@@ -49,7 +49,7 @@ public extension Ledger {
         for plan in plans {
             for date in plan.scheduledDates(from: first, through: last, calendar: calendar) {
                 let occurrence = PlanOccurrence(plan: plan, date: date, calendar: calendar)
-                if included.insert(occurrence.id).inserted {
+                if occurrence.isScheduled && included.insert(occurrence.id).inserted {
                     occurrences.append(occurrence)
                 }
             }
@@ -60,7 +60,7 @@ public extension Ledger {
             guard let dueDate = entry.planOccurrenceDate,
                   let planID = entry.planID, let plan = plansByID[planID] else { continue }
             let date = calendar.startOfDay(for: dueDate)
-            guard date >= first, date <= last else { continue }
+            guard date >= first, date <= last, !plan.isDeleted(on: date, calendar: calendar) else { continue }
             let occurrence = PlanOccurrence(plan: plan, date: date, isScheduled: false, calendar: calendar)
             if included.insert(occurrence.id).inserted {
                 occurrences.append(occurrence)
@@ -84,7 +84,7 @@ public extension Ledger {
     func skippedPlanOccurrences(calendar: Calendar = .current) -> [PlanOccurrence] {
         plans.flatMap { plan in
             let dates = Set((plan.skippedDates ?? []).map { calendar.startOfDay(for: $0) })
-            return dates.map { PlanOccurrence(plan: plan, date: $0, calendar: calendar) }
+            return dates.map { PlanOccurrence(plan: plan, date: $0, calendar: calendar) }.filter(\.isSkipped)
         }
         .sorted { $0.date > $1.date }
     }

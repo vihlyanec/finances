@@ -90,7 +90,7 @@ public extension Ledger {
         selectedIndexes: Set<Int>? = nil, allowPossibleDuplicates: Bool = false,
         through date: Date = Date(), calendar: Calendar = .current
     ) throws -> Int {
-        guard accounts.contains(where: { $0.id == accountID }) else { throw LedgerError.account }
+        guard activeAccounts.contains(where: { $0.id == accountID }) else { throw LedgerError.account }
         guard let source = StatementSource(accountID: accountID, fingerprint: sourceFingerprint) else {
             throw StatementImportError.missingFingerprint
         }

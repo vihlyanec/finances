@@ -633,10 +633,11 @@ private struct FinanceWindow: View {
     @ViewBuilder
     private var sidebarBalances: some View {
         let book = store.book
-        let settings = book.accountSidebarSettings?.normalized(for: book.accounts) ?? AccountSidebarSettings()
-        let accounts = settings.visibleAccounts(in: book.accounts)
+        let active = book.activeAccounts
+        let settings = book.accountSidebarSettings?.normalized(for: active) ?? AccountSidebarSettings()
+        let accounts = settings.visibleAccounts(in: active)
         if accounts.isEmpty && settings.groups.isEmpty {
-            Text(book.accounts.isEmpty ? "Нет счетов" : "Нет отображаемых счетов")
+            Text(active.isEmpty ? "Нет счетов" : "Нет отображаемых счетов")
                 .font(.system(size: 11))
                 .foregroundStyle(Palette.muted)
                 .padding(.horizontal, 8)

@@ -165,7 +165,7 @@ struct OverviewScreen: View {
                             let plan = item.occurrence.plan
                             let income = plan.kind == .income
                             Button {
-                                edit(.editPlan(plan))
+                                edit(.editPlan(item.occurrence))
                             } label: {
                                 SummaryRow(
                                     icon: income ? "arrow.down.left" : "arrow.up.right",
@@ -255,7 +255,7 @@ struct OverviewScreen: View {
                     .help("Все счета")
                 }
                 VStack(spacing: 2) {
-                    ForEach(book.accounts.prefix(3)) { account in
+                    ForEach(book.activeAccounts.prefix(3)) { account in
                         Button { select(.accounts) } label: {
                             SummaryRow(
                                 icon: account.icon,

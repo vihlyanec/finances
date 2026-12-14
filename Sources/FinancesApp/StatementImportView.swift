@@ -25,7 +25,8 @@ struct StatementImportView: View {
         self.store = store
         self.onImported = onImported
         self.onDiscard = onDiscard
-        _accountID = State(initialValue: store.book.accounts.count == 1 ? store.book.accounts.first?.id : nil)
+        let accounts = store.book.activeAccounts
+        _accountID = State(initialValue: accounts.count == 1 ? accounts.first?.id : nil)
         _selectedCategories = State(initialValue: Dictionary(
             review.rows.compactMap { row in row.categoryID.map { (row.sourceIndex, $0) } },
             uniquingKeysWith: { first, _ in first }
@@ -53,7 +54,7 @@ struct StatementImportView: View {
         }
         .onReceive(store.$book.dropFirst()) { book in
             guard let accountID else { return }
-            guard book.accounts.contains(where: { $0.id == accountID }) else {
+            guard book.activeAccounts.contains(where: { $0.id == accountID }) else {
                 self.accountID = nil
                 return
             }
@@ -97,14 +98,14 @@ struct StatementImportView: View {
                     .font(.system(size: 12, weight: .semibold))
                 FinanceSelect(
                     selection: $accountID,
-                    choices: store.book.accounts.map { FinanceOption(
+                    choices: store.book.activeAccounts.map { FinanceOption(
                         Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color)
                     ) },
                     placeholder: "Выбери счёт",
                     label: "Счёт выписки"
                 )
                 .frame(width: FinanceLayout.isPhone ? nil : 245)
-                .disabled(store.book.accounts.isEmpty || store.isDemo || !store.isBookAvailable)
+                .disabled(store.book.activeAccounts.isEmpty || store.isDemo || !store.isBookAvailable)
                 if !FinanceLayout.isPhone { Spacer() }
                 if review.rejectedCount > 0 {
                     Label("Не прошли проверку: \(review.rejectedCount)", systemImage: "exclamationmark.triangle")
@@ -113,7 +114,7 @@ struct StatementImportView: View {
                 }
             }
 
-            if store.book.accounts.isEmpty {
+            if store.book.activeAccounts.isEmpty {
                 Text("Добавь счёт в разделе «Счета», затем вернись к черновику.")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.muted)
@@ -295,7 +296,7 @@ struct StatementImportView: View {
 
     private var canEdit: Bool {
         !store.isDemo && store.isBookAvailable
-            && store.book.accounts.contains(where: { $0.id == accountID })
+            && store.book.activeAccounts.contains(where: { $0.id == accountID })
     }
 
     private var defaultIndexes: Set<Int> {

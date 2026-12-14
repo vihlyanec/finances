@@ -3,12 +3,14 @@ import Foundation
 import Testing
 
 private func readAnswer(
-    _ body: String, mediaType: String = "text/event-stream; charset=utf-8",
+    _ body: String, mediaType: String? = "text/event-stream; charset=utf-8",
     requestID: String = "req_local_example"
 ) async throws -> String {
+    var headers = ["x-request-id": requestID]
+    if let mediaType { headers["Content-Type"] = mediaType }
     let response = try #require(HTTPURLResponse(
         url: URL(string: "https://example.invalid")!, statusCode: 200, httpVersion: nil,
-        headerFields: ["Content-Type": mediaType, "x-request-id": requestID]
+        headerFields: headers
     ))
     let bytes = AsyncStream<UInt8> { continuation in
         for byte in body.utf8 {
@@ -17,6 +19,33 @@ private func readAnswer(
         continuation.finish()
     }
     return try await ChatGPTResponses.consume(bytes, response: response) { _ in }
+}
+
+@Test(arguments: ["text/plain", "application/octet-stream", nil] as [String?])
+func chatReadsSSEWhenTheContentTypeIsMissingOrGeneric(mediaType: String?) async throws {
+    let text = "\u{FEFF}\r\nid: 1\r\nevent: response.output_text.delta\r\ndata: {\"delta\":\"Готово\"}\r\n\r\n"
+    let completed = "data: {\"type\":\"response.completed\"}\r\n\r\n"
+    #expect(try await readAnswer(text + completed, mediaType: mediaType) == "Готово")
+
+    do {
+        _ = try await readAnswer(text + "data: [DONE]\r\n\r\n", mediaType: mediaType)
+        Issue.record("An unlabelled incomplete stream was treated as successful")
+    } catch ChatGPTResponsesError.interrupted {}
+}
+
+@Test func chatAcceptsOnlyACompletedStructuredAnswerFromGenericContent() async throws {
+    let body = """
+        {"object":"response","status":"completed","output":[
+        {"type":"message","content":[{"type":"output_text","text":"Готово"}]}]}
+        """
+    #expect(try await readAnswer(" \n" + body, mediaType: "text/plain") == "Готово")
+
+    do {
+        _ = try await readAnswer("<!DOCTYPE html><html>private test payload</html>", mediaType: nil)
+        Issue.record("An unlabelled HTML page was treated as an answer")
+    } catch ChatGPTResponsesError.unexpectedAnswerTransport(let requestID) {
+        #expect(requestID == "req_local_example")
+    }
 }
 
 @Test func chatAcceptsNamedFramesAndIgnoresUnrelatedStreamPayloads() async throws {

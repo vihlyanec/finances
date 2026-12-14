@@ -45,10 +45,76 @@ private func date(_ year: Int, _ month: Int, _ day: Int) -> Date {
     #expect(days[5].expensesReachedIncome)
     #expect(days[7].incomeTotal == 40_000)
     #expect(days[7].expenseTotal == 25_000)
+    #expect(days[7].income == 40_000)
+    #expect(days[7].expense == 5_000)
+    #expect(days[7].balance == 15_000)
     #expect(!days[7].expensesReachedIncome)
     #expect(days[13].incomeTotal == 100_000)
+    #expect(days[13].income == 60_000)
+    #expect(days[13].balance == 75_000)
     #expect(days.last?.incomeTotal == 100_000)
     #expect(days.last?.expenseTotal == 25_000)
+}
+
+@Test func monthlyCashFlowShowsTheAmountMissingForANextMonthPayment() throws {
+    let checking = Account(name: "Тестовый счёт", openingBalance: 1_100_000)
+    let bills = Account(name: "Тестовый счёт для платежей")
+    let reserve = Account(name: "Тестовый защищённый остаток", openingBalance: 1_300_000, isSpendable: false)
+    var ledger = Ledger()
+    ledger.accounts = [checking, bills, reserve]
+    try ledger.add(Entry(kind: .income, title: "Тестовое поступление", amount: 200_000,
+                         date: date(2026, 12, 8), accountID: checking.id))
+    try ledger.add(Plan(kind: .income, title: "Тестовый доход перед оплатой", amount: 500_000,
+                        date: date(2026, 12, 28), accountID: checking.id))
+    try ledger.add(Plan(kind: .expense, title: "Тестовая крупная оплата", amount: 2_500_000,
+                        date: date(2027, 1, 4), accountID: checking.id))
+    try ledger.add(Plan(kind: .income, title: "Тестовый доход после оплаты", amount: 900_000,
+                        date: date(2027, 1, 6), accountID: checking.id))
+    try ledger.add(Plan(kind: .expense, title: "Тестовый отдельный платёж", amount: 100_000,
+                        date: date(2027, 1, 7), accountID: bills.id))
+
+    let days = ledger.monthlyCashFlow(for: date(2027, 1, 1), now: date(2026, 12, 9), calendar: flowCalendar)
+    let first = try #require(days.first)
+    let payment = try #require(days.first { $0.date == date(2027, 1, 4) })
+    let recovery = try #require(days.first { $0.date == date(2027, 1, 6) })
+    let localGap = try #require(days.first { $0.date == date(2027, 1, 7) })
+
+    #expect(first.balance == 1_800_000)
+    #expect(first.incomeTotal == 0)
+    #expect(payment.expense == 2_500_000)
+    #expect(payment.balance == -700_000)
+    #expect(payment.shortfall == 700_000)
+    #expect(recovery.income == 900_000)
+    #expect(recovery.balance == 200_000)
+    #expect(recovery.shortfall == 0)
+    #expect(localGap.balance == 100_000)
+    #expect(localGap.shortfall == 0)
+    #expect(localGap.accountShortfall == 100_000)
+}
+
+@Test func monthlyCashFlowUsesOpeningCashAndPostedTransfersForPastDays() throws {
+    let checking = Account(name: "Тестовый счёт", openingBalance: 3_000_000)
+    let reserve = Account(name: "Тестовый резерв", isSpendable: false)
+    var ledger = Ledger()
+    ledger.accounts = [checking, reserve]
+    try ledger.add(Entry(kind: .income, title: "Тестовый прошлый доход", amount: 500_000,
+                         date: date(2026, 12, 31), accountID: checking.id))
+    try ledger.add(Entry(kind: .expense, title: "Тестовая покупка", amount: 2_500_000,
+                         date: date(2027, 1, 1), accountID: checking.id))
+    try ledger.add(Entry(kind: .transfer, title: "Тестовый перевод", amount: 200_000,
+                         date: date(2027, 1, 3), accountID: checking.id, destinationID: reserve.id))
+
+    let days = ledger.monthlyCashFlow(for: date(2027, 1, 1), now: date(2027, 2, 1), calendar: flowCalendar)
+    let purchase = try #require(days.first)
+    let transfer = try #require(days.first { $0.date == date(2027, 1, 3) })
+    #expect(purchase.expensesReachedIncome)
+    #expect(purchase.balance == 1_000_000)
+    #expect(purchase.shortfall == 0)
+    #expect(purchase.accountShortfall == 0)
+    #expect(transfer.income == 0)
+    #expect(transfer.expense == 0)
+    #expect(transfer.balance == 800_000)
+    #expect(days.last?.balance == 800_000)
 }
 
 @Test func monthlyCashFlowUsesRecordedEntriesForAPastLeapMonth() throws {

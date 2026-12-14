@@ -4,7 +4,7 @@ import SwiftUI
 enum EditorRoute: Identifiable {
     case new(kind: EntryKind = .expense, accountID: UUID? = nil, planned: Bool = false, date: Date? = nil)
     case editOperation(Entry)
-    case editPlan(Plan)
+    case editPlan(PlanOccurrence)
     case fulfillOccurrence(PlanOccurrence)
 
     var id: String {
@@ -12,7 +12,8 @@ enum EditorRoute: Identifiable {
         case let .new(kind, accountID, planned, date):
             "new-\(kind.rawValue)-\(accountID?.uuidString ?? "default")-\(planned)-\(date?.timeIntervalSinceReferenceDate ?? 0)"
         case let .editOperation(entry): "entry-\(entry.id)"
-        case let .editPlan(plan): "plan-\(plan.id)"
+        case let .editPlan(occurrence):
+            "plan-\(occurrence.plan.id)-\(occurrence.date.timeIntervalSinceReferenceDate)"
         case let .fulfillOccurrence(occurrence):
             "fulfill-\(occurrence.plan.id)-\(occurrence.date.timeIntervalSinceReferenceDate)"
         }
@@ -22,6 +23,55 @@ enum EditorRoute: Identifiable {
         if case let .fulfillOccurrence(occurrence) = self { occurrence } else { nil }
     }
 
+}
+
+@MainActor
+struct PlanDeletionButton<Label: View>: View {
+    let occurrence: PlanOccurrence
+    let store: AppStore
+    var onDelete: () -> Void = {}
+    @ViewBuilder var label: () -> Label
+
+    @State private var confirmsDeletion = false
+    @State private var deletionError: String?
+
+    var body: some View {
+        Button(role: .destructive) { confirmsDeletion = true } label: { label() }
+            .confirmationDialog("Удалить «\(occurrence.plan.title)»?", isPresented: $confirmsDeletion, titleVisibility: .visible) {
+                if occurrence.plan.recurrence != nil {
+                    Button("Удалить только это событие", role: .destructive) { remove(singleOccurrence: true) }
+                    Button("Удалить всю цепочку", role: .destructive) { remove(singleOccurrence: false) }
+                } else {
+                    Button("Удалить план", role: .destructive) { remove(singleOccurrence: false) }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                Text("Событие на \(fullDate(occurrence.date))\nЗаписанные операции останутся в истории.")
+            }
+            .alert("Не удалось удалить план", isPresented: Binding(
+                get: { deletionError != nil },
+                set: { if !$0 { deletionError = nil } }
+            )) {
+                Button("Закрыть", role: .cancel) { deletionError = nil }
+            } message: {
+                Text(deletionError ?? "")
+            }
+    }
+
+    private func remove(singleOccurrence: Bool) {
+        do {
+            try store.commitChanges { book in
+                if singleOccurrence {
+                    try book.deletePlanOccurrence(occurrence)
+                } else {
+                    book.deletePlan(occurrence.plan.id)
+                }
+            }
+            onDelete()
+        } catch {
+            deletionError = error.localizedDescription
+        }
+    }
 }
 
 extension PlanRecurrence {
@@ -104,7 +154,9 @@ struct OperationEditor: View {
             plan = nil
             initialKind = kind == .debtOut ? .debtIn : kind
             initialPlanned = planned && (kind == .income || kind == .expense)
-            initialAccount = accountID ?? store.book.accounts.first(where: \.isSpendable)?.id ?? store.book.accounts.first?.id
+            let accounts = store.book.activeAccounts
+            initialAccount = accounts.first(where: { $0.id == accountID })?.id
+                ?? accounts.first(where: \.isSpendable)?.id ?? accounts.first?.id
             initialDate = initialPlanned ? (date ?? now) : min(date ?? now, now)
             identifier = UUID()
             _debtDirection = State(initialValue: kind == .debtIn ? .iOwe : .owedToMe)
@@ -116,7 +168,8 @@ struct OperationEditor: View {
             initialAccount = operation.accountID
             initialDate = operation.date
             identifier = operation.id
-        case let .editPlan(item):
+        case let .editPlan(occurrence):
+            let item = occurrence.plan
             entry = nil
             plan = item
             initialKind = item.kind.entryKind
@@ -153,7 +206,7 @@ struct OperationEditor: View {
         _title = State(initialValue: entry?.title ?? plan?.title ?? "")
         _date = State(initialValue: initialDate)
         _accountID = State(initialValue: initialAccount)
-        _destinationID = State(initialValue: entry?.destinationID ?? store.book.accounts.first(where: { $0.id != initialAccount })?.id)
+        _destinationID = State(initialValue: entry?.destinationID ?? store.book.activeAccounts.first(where: { $0.id != initialAccount })?.id)
         _categoryID = State(initialValue: entry?.categoryID ?? plan?.categoryID)
         _planLink = State(initialValue: occurrence?.id ?? previousLink)
         _recurrence = State(initialValue: plan?.recurrence)
@@ -204,7 +257,7 @@ struct OperationEditor: View {
         }
         .onChange(of: accountID) { _, value in
             if destinationID == value {
-                destinationID = store.book.accounts.first { $0.id != value }?.id
+                destinationID = store.book.activeAccounts.first { $0.id != value }?.id
             }
         }
         .onChange(of: planLink) { _, selected in
@@ -302,12 +355,15 @@ struct OperationEditor: View {
         }
 
         pair {
-            field(accountLabel) { accountPicker(accountLabel, selection: $accountID, accounts: store.book.accounts) }
+            field(accountLabel) {
+                accountPicker(accountLabel, selection: $accountID,
+                              accounts: store.book.selectableAccounts(including: accountID))
+            }
         } beside: {
             if kind == .transfer {
                 field("Куда перевести") {
                     accountPicker("Куда перевести", selection: $destinationID,
-                                  accounts: store.book.accounts.filter { $0.id != accountID })
+                                  accounts: store.book.selectableAccounts(including: destinationID).filter { $0.id != accountID })
                 }
             } else if isDebt {
                 field("Дата возврата") { dueDateField }
@@ -469,7 +525,7 @@ struct OperationEditor: View {
                     let otherIDs = Set(allocationRows.filter { $0.id != row.id }.compactMap(\.accountID))
                     HStack(spacing: 7) {
                         accountPicker("Счёт распределения", selection: $row.accountID,
-                                      accounts: store.book.accounts.filter { !otherIDs.contains($0.id) })
+                                      accounts: store.book.selectableAccounts(including: row.accountID).filter { !otherIDs.contains($0.id) })
                         HStack(spacing: 4) {
                             TextField("0", text: $row.percent)
                                 .textFieldStyle(.plain)
@@ -648,6 +704,13 @@ struct OperationEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 7) {
+                if case let .editPlan(occurrence) = route {
+                    PlanDeletionButton(occurrence: occurrence, store: store, onDelete: { dismiss() }) {
+                        Label("Удалить", systemImage: "trash")
+                            .foregroundStyle(Palette.negative)
+                    }
+                    .buttonStyle(FinanceButtonStyle())
+                }
                 Spacer()
                 Button("Отмена") { dismiss() }
                     .buttonStyle(FinanceButtonStyle())
@@ -728,8 +791,8 @@ struct OperationEditor: View {
     }
 
     private var planKindIsLocked: Bool {
-        guard case let .editPlan(plan) = route else { return false }
-        return store.book.entries.contains { $0.planID == plan.id }
+        guard case let .editPlan(occurrence) = route else { return false }
+        return store.book.entries.contains { $0.planID == occurrence.plan.id }
     }
 
     private var kindOptions: [FinanceOption<EntryKind>] {
@@ -795,7 +858,7 @@ struct OperationEditor: View {
         switch route {
         case .new: planned ? "Новый план" : "Новая операция"
         case .editOperation: "Изменить операцию"
-        case .editPlan(let plan): plan.recurrence == nil ? "Изменить план" : "Изменить серию"
+        case .editPlan(let occurrence): occurrence.plan.recurrence == nil ? "Изменить план" : "Изменить серию"
         case .fulfillOccurrence: "Записать факт"
         }
     }
@@ -832,7 +895,7 @@ struct OperationEditor: View {
     private var normalizedTitle: String { cleanTitle.isEmpty ? suggestedTitle : cleanTitle }
     private var unusedAccounts: [Account] {
         let selected = Set(allocationRows.compactMap(\.accountID))
-        return store.book.accounts.filter { !selected.contains($0.id) }
+        return store.book.activeAccounts.filter { !selected.contains($0.id) }
     }
 
     private var parsedAllocations: [Allocation]? {
@@ -898,7 +961,7 @@ struct OperationEditor: View {
     }
 
     private func validateFields() -> String? {
-        if store.book.accounts.isEmpty { return "Создайте счёт, чтобы записать операцию." }
+        if accountID == nil && store.book.activeAccounts.isEmpty { return "Создайте счёт, чтобы записать операцию." }
         if accountID == nil { return "Выберите счёт." }
         if kind == .transfer && destinationID == nil { return "Выберите второй счёт для перевода." }
         if amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -963,6 +1026,10 @@ struct OperationEditor: View {
 
     @discardableResult
     private func applyEdit(_ entry: Entry, goalAmount: Money?, to ledger: inout Ledger) throws -> Entry {
+        if case let .editPlan(occurrence) = route,
+           !ledger.plans.contains(where: { $0.id == occurrence.plan.id }) {
+            throw LedgerError.deletedPlanOccurrence
+        }
         var result = entry
         if planned {
             try ledger.add(Plan(
@@ -999,7 +1066,7 @@ struct OperationEditor: View {
             withAnimation(.easeInOut(duration: 0.16)) {
                 distributes = enabled
                 if enabled && allocationRows.isEmpty {
-                    let all = Set(store.book.accounts.map(\.id))
+                    let all = Set(store.book.activeAccounts.map(\.id))
                     allocationRows = store.book.allocations.filter { all.contains($0.accountID) }.map(AllocationRow.init)
                 }
             }

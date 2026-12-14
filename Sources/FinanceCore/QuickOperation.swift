@@ -31,7 +31,7 @@ public struct QuickOperationDraft {
 
     public func validation(in ledger: Ledger, now: Date = Date(), calendar: Calendar = .current) throws {
         guard let amount, amount > 0 else { throw QuickOperationError.missingAmount }
-        guard let accountID, ledger.accounts.contains(where: { $0.id == accountID }) else {
+        guard let accountID, ledger.activeAccounts.contains(where: { $0.id == accountID }) else {
             throw QuickOperationError.missingAccount
         }
 
@@ -41,7 +41,7 @@ public struct QuickOperationDraft {
             break
         case .transfer:
             guard !isFuture else { throw QuickOperationError.futureTransfer }
-            guard let destinationID, ledger.accounts.contains(where: { $0.id == destinationID }) else {
+            guard let destinationID, ledger.activeAccounts.contains(where: { $0.id == destinationID }) else {
                 throw QuickOperationError.missingDestination
             }
             guard accountID != destinationID else { throw QuickOperationError.sameAccount }

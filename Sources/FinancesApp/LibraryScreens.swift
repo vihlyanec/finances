@@ -13,6 +13,7 @@ struct LibraryScreen: View {
     @State private var expandedEntries: Set<UUID> = []
     @State private var month = Date.now
     @State private var isReorderingAccounts = false
+    @State private var accountRemoval: (account: Account, mode: AccountRemoval)?
 
     var body: some View {
         Group {
@@ -67,7 +68,7 @@ struct LibraryScreen: View {
                 )
                 .frame(width: FinanceLayout.isPhone ? nil : 174)
                 if !FinanceLayout.isPhone { Spacer(minLength: 0) }
-                if let selectedAccount {
+                if let selectedAccount, book.activeAccounts.contains(where: { $0.id == selectedAccount }) {
                     LibraryAction("Операция по счёту", symbol: "plus") {
                         openEditor(.new(kind: .expense, accountID: selectedAccount))
                     }
@@ -141,7 +142,7 @@ struct LibraryScreen: View {
                         let plan = occurrence.plan
                         let date = libraryDate(occurrence.date, format: "d MMM yyyy")
                         HStack(spacing: 10) {
-                            Button { openEditor(.editPlan(plan)) } label: {
+                            Button { openEditor(.editPlan(occurrence)) } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(plan.title).fontWeight(.semibold).foregroundStyle(Palette.text)
                                     Text("\(date) · \(accountName(plan.accountID))").foregroundStyle(Palette.muted)
@@ -474,7 +475,7 @@ struct LibraryScreen: View {
         FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 6 : 14, alignment: .center) {
             fields()
             action()
-                .frame(width: FinanceLayout.isPhone ? nil : 150, alignment: .trailing)
+                .frame(width: FinanceLayout.isPhone ? nil : 178, alignment: .trailing)
                 .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
         }
         .padding(.horizontal, 14)
@@ -578,7 +579,7 @@ struct LibraryScreen: View {
         let glyphTint = category.map { Palette.color($0.color) } ?? tint
 
         return planLine {
-            Button { openEditor(.editPlan(item)) } label: {
+            Button { openEditor(.editPlan(occurrence)) } label: {
                 planColumns {
                     HStack(spacing: 10) {
                         Glyph(category?.icon ?? (item.kind == .income ? "arrow.down.left" : "arrow.up.right"), tint: glyphTint, size: 28)
@@ -643,6 +644,16 @@ struct LibraryScreen: View {
             .help("Пропустить")
             .accessibilityLabel("Пропустить")
             .accessibilityHint(actionHint)
+
+            PlanDeletionButton(occurrence: occurrence, store: store) {
+                Image(systemName: "trash")
+                    .frame(width: FinanceLayout.isPhone ? 28 : 11,
+                           height: FinanceLayout.isPhone ? 44 : nil)
+            }
+            .buttonStyle(LibraryCompactButtonStyle(tint: Palette.negative))
+            .help("Удалить план")
+            .accessibilityLabel("Удалить план")
+            .accessibilityHint(actionHint)
         }
     }
 
@@ -660,6 +671,8 @@ struct LibraryScreen: View {
     // MARK: Accounts
 
     private var accounts: some View {
+        let visible = book.activeAccounts
+        let archived = book.accounts.filter(\.isArchived)
         let balances = book.balances()
         let available = book.availableBalance(in: balances)
         let totals = book.accounts.reduce(into: (all: Int128.zero, reserved: Int128.zero)) { totals, account in
@@ -681,7 +694,7 @@ struct LibraryScreen: View {
                 }
                 if !FinanceLayout.isPhone { Spacer(minLength: 8) }
                 HStack(spacing: 8) {
-                    if isReorderingAccounts || book.accounts.count > 1 {
+                    if isReorderingAccounts || visible.count > 1 {
                         LibraryAction(isReorderingAccounts ? "Готово" : "Порядок счетов",
                                       symbol: isReorderingAccounts ? "checkmark" : "arrow.up.arrow.down") {
                             isReorderingAccounts.toggle()
@@ -694,18 +707,63 @@ struct LibraryScreen: View {
             .padding(.bottom, 2)
 
             LibraryTable {
-                if book.accounts.isEmpty {
+                if visible.isEmpty {
                     EmptyNotice("Нет счетов", detail: "Создайте первый счёт, чтобы записывать операции.", symbol: "wallet.bifold")
                 } else {
                     VStack(spacing: 0) {
                         if !FinanceLayout.isPhone { accountHeadline }
-                        ForEach(Array(book.accounts.enumerated()), id: \.element.id) { index, account in
-                            accountRow(account, at: index)
-                            if index < book.accounts.count - 1 { libraryDivider }
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, account in
+                            accountRow(account, at: index, count: visible.count)
+                            if index < visible.count - 1 { libraryDivider }
                         }
                     }
                 }
             }
+
+            if !archived.isEmpty { archivedAccounts(archived) }
+        }
+        .alert(accountRemoval?.mode == .archive ? "Переместить счёт в архив?" : "Удалить счёт?", isPresented: Binding(
+            get: { accountRemoval != nil }, set: { if !$0 { accountRemoval = nil } }
+        ), presenting: accountRemoval) { removal in
+            Button(removal.mode == .archive ? "В архив" : "Удалить счёт", role: .destructive) {
+                store.commit { try $0.removeAccount(removal.account.id, as: removal.mode, on: ledgerToday) }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { removal in
+            if removal.mode == .archive {
+                Text("«\(removal.account.name)» исчезнет из активных счетов. История операций сохранится. Счёт можно вернуть из архива.")
+            } else {
+                Text("Счёт «\(removal.account.name)» и его остаток будут убраны из учёта.")
+            }
+        }
+    }
+
+    private func archivedAccounts(_ accounts: [Account]) -> some View {
+        LibraryTable {
+            DisclosureGroup("Архив счетов") {
+                ForEach(accounts) { account in
+                    HStack(spacing: 10) {
+                        Glyph(account.icon, tint: Palette.color(account.color), size: 28)
+                        Text(account.name)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(rub(book.balance(for: account.id)))
+                            .monospacedDigit()
+                            .foregroundStyle(Palette.muted)
+                            .lineLimit(1)
+                        LibraryAction("Вернуть", symbol: "arrow.uturn.backward") {
+                            store.commit { try $0.restoreAccount(account.id) }
+                        }
+                        .accessibilityLabel("Вернуть счёт «\(account.name)»")
+                    }
+                    .frame(minHeight: 34)
+                    if account.id != accounts.last?.id { libraryDivider }
+                }
+                .padding(.top, 5)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
@@ -741,7 +799,7 @@ struct LibraryScreen: View {
         .background(Palette.raised)
     }
 
-    private func accountRow(_ account: Account, at index: Int) -> some View {
+    private func accountRow(_ account: Account, at index: Int, count: Int) -> some View {
         let tint = Palette.color(account.color)
         return FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
             HStack(spacing: 10) {
@@ -788,7 +846,7 @@ struct LibraryScreen: View {
                 if isReorderingAccounts {
                     HStack(spacing: 4) {
                         accountMoveButton(account, up: true, isDisabled: index == 0)
-                        accountMoveButton(account, up: false, isDisabled: index == book.accounts.count - 1)
+                        accountMoveButton(account, up: false, isDisabled: index == count - 1)
                     }
                 } else {
                     accountActions(account)
@@ -830,6 +888,8 @@ struct LibraryScreen: View {
                 Button("Добавить расход", systemImage: "arrow.up.right") { openEditor(.new(kind: .expense, accountID: account.id)) }
                 Button("Добавить доход", systemImage: "arrow.down.left") { openEditor(.new(kind: .income, accountID: account.id)) }
                 Button("Перевести между счетами", systemImage: "arrow.left.arrow.right") { openEditor(.new(kind: .transfer, accountID: account.id)) }
+                Divider()
+                Button("Удалить счёт", systemImage: "trash", role: .destructive) { requestAccountRemoval(account) }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12, weight: .semibold))
@@ -842,6 +902,14 @@ struct LibraryScreen: View {
             .fixedSize()
             .help("Действия со счётом")
             .accessibilityLabel("Действия со счётом \(account.name)")
+        }
+    }
+
+    private func requestAccountRemoval(_ account: Account) {
+        do {
+            accountRemoval = (account, try book.accountRemoval(for: account.id, on: ledgerToday))
+        } catch {
+            store.errorMessage = error.localizedDescription
         }
     }
 

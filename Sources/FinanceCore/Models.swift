@@ -39,9 +39,11 @@ public struct Account: Identifiable, Codable, Sendable, Equatable {
     public var accruesDaily: Bool
     public var interestStart: Date
     var interestProcessedThrough: Date?
+    var archiveStatus: Bool?
 
     /// Accounts without an explicit setting retain the default for their type.
     public var countsTowardFreeBalance: Bool { countsTowardFreeBalanceOverride ?? isSpendable }
+    public var isArchived: Bool { archiveStatus == true }
 
     public init(
         id: UUID = UUID(),
@@ -258,6 +260,7 @@ public struct Plan: Identifiable, Codable, Sendable, Equatable {
     public var recurrence: PlanRecurrence?
     // Optional so ledgers saved before occurrence skips decode without migration.
     var skippedDates: [Date]?
+    var deletedDates: [Date]?
 
     public init(
         id: UUID = UUID(),
@@ -285,6 +288,14 @@ public struct Plan: Identifiable, Codable, Sendable, Equatable {
 
     public func isSkipped(on date: Date, calendar: Calendar = .current) -> Bool {
         skippedDates?.contains { calendar.isDate($0, inSameDayAs: date) } ?? false
+    }
+
+    func isDeleted(on date: Date, calendar: Calendar) -> Bool {
+        recurrence != nil && (deletedDates?.contains { calendar.isDate($0, inSameDayAs: date) } ?? false)
+    }
+
+    func isExcluded(on date: Date, calendar: Calendar) -> Bool {
+        isSkipped(on: date, calendar: calendar) || isDeleted(on: date, calendar: calendar)
     }
 }
 

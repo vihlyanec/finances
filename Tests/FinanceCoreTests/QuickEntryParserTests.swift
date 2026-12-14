@@ -55,7 +55,7 @@ private func parseQuickEntry(
     let paused = parseQuickEntry("продукты 1200 сегодня", completeTrailingToken: true)
     #expect(paused.date == quickDate(2026, 12, 7))
     #expect(paused.amount == 120_000)
-    #expect(paused.text == "продукты 1200")
+    #expect(paused.text == "продукты 1200 ")
 
     let ordinaryWords = parseQuickEntry("доходность магазина и меню завтрака ", finalize: false)
     #expect(ordinaryWords.kind == nil)
@@ -164,4 +164,42 @@ private func parseQuickEntry(
     #expect(parsed.categoryQuery == "Прочий доход")
     #expect(parsed.accountQuery == "Вклад 1234")
     #expect(parsed.activeCommand == .account)
+}
+
+@Test func recognizingMetadataPreservesTheSeparatorAfterTheAmount() {
+    for phrase in ["1200 12 декабря", "1200 перевод", "1200 12 декабря перевод", "1200 перевод "] {
+        let parsed = parseQuickEntry(phrase, completeTrailingToken: true)
+        #expect(parsed.amount == 120_000)
+        #expect(parsed.text == "1200 ")
+    }
+    let explicit = parseQuickEntry("=850 12 декабря", completeTrailingToken: true)
+    #expect(explicit.date == quickDate(2026, 12, 12))
+    #expect(explicit.amount == 85_000)
+    #expect(explicit.text == "=850 ")
+
+    let transfer = parseQuickEntry("=850 перевод 12 декабря", completeTrailingToken: true)
+    #expect(transfer.kind == .transfer)
+    #expect(transfer.date == quickDate(2026, 12, 12))
+    #expect(transfer.amount == 85_000)
+    #expect(transfer.text == "=850 ")
+}
+
+@Test func choosingAnInlineSuggestionLeavesSpaceForContinuedTyping() {
+    let category = parseQuickEntry("1200 !Книги и журналы")
+    #expect(category.categoryQuery == "Книги и журналы")
+    #expect(category.removingCommand(.category, preservingTrailingSpace: true) == "1200 ")
+    #expect(category.removingCommand(.category) == "1200")
+
+    let account = parseQuickEntry("=850 /Резерв")
+    #expect(account.removingCommand(.account, preservingTrailingSpace: true) == "=850 ")
+    let categoryOnly = parseQuickEntry("!Книги")
+    #expect(categoryOnly.removingCommand(.category, preservingTrailingSpace: true).isEmpty)
+}
+
+@Test func standaloneDateTextAfterCategoryMarkerCanBeTheCategoryName() {
+    let category = parseQuickEntry("850 !12 декабря", completeTrailingToken: true)
+    #expect(category.categoryQuery == "12 декабря")
+    #expect(category.date == nil)
+    #expect(category.amount == 85_000)
+    #expect(category.text == "850 !12 декабря")
 }
