@@ -21,20 +21,6 @@ struct FinancesApplication: App {
                     quickEntry.start(store: store)
                     store.connectReminders(reminders)
                 }
-                .task { await updates.monitor() }
-                .alert(updates.notice?.title ?? "Обновление", isPresented: Binding(
-                    get: { updates.notice != nil },
-                    set: { if !$0 { updates.notice = nil } }
-                ), presenting: updates.notice) { notice in
-                    if let downloadURL = notice.downloadURL {
-                        Button("Скачать ZIP") { NSWorkspace.shared.open(downloadURL) }
-                        Button("Позже", role: .cancel) {}
-                    } else {
-                        Button("Закрыть", role: .cancel) {}
-                    }
-                } message: { notice in
-                    Text(notice.message)
-                }
         }
         .defaultSize(width: 1260, height: 860)
         .windowStyle(.hiddenTitleBar)

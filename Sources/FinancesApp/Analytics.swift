@@ -68,7 +68,8 @@ struct AnalyticsScreen: View {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Приложение берёт текущие остатки и добавляет по датам невыполненные планы с учётом повторов, ожидаемые платежи по долгам и расчётные проценты по счетам.")
                     Text("Лимит показывает, какую одинаковую сумму можно тратить каждый день выбранного периода, сохраняя неотрицательный доступный остаток. Он учитывает доступные деньги и суммы для покрытия минуса по другим счетам. Будущие проценты видны в прогнозе, но исключены из лимита, так как расходы снижают начисления.")
-                    Text("Календарь показывает свободный остаток на конец дня. Прошедшие дни отражают фактические операции, с сегодняшнего дня учитывается и план. Лимит дополнительно учитывает, сколько денег доступно прямо сейчас.")
+                    Text("Зелёная линия начинается с доступного остатка на начало месяца и растёт с поступлениями. Синяя линия накапливает списания. Разница между линиями показывает свободный остаток на конец дня. График также учитывает переводы, которые меняют свободный остаток.")
+                    Text("Прошедшие дни отражают фактические операции, с сегодняшнего дня учитывается и план. Лимит дополнительно учитывает, сколько денег доступно прямо сейчас.")
                     Text("Просроченный разовый платёж учитывается сегодня. Для повторяющегося расхода прогноз добавляет остаток с последней прошедшей даты. Чтобы просроченное поступление снова появилось в прогнозе, перенесите его на ожидаемую дату.")
                 }
                 .font(.system(size: 12))
@@ -212,11 +213,12 @@ struct ForecastChart: View {
         let days: [MonthlyCashFlowDay]
         let today: Date
         let shift: (Int) -> Void
+        let curve: MonthlyFlowCurve
 
         var subtitle: String {
-            if let lastDay = days.last, today >= lastDay.end { return "Фактические суммы по дням" }
-            if today < start { return "Прогноз по дням" }
-            return "Факт и прогноз по дням"
+            if let lastDay = days.last, today >= lastDay.end { return "С начала месяца · факт" }
+            if today < start { return "С начала месяца · прогноз" }
+            return "С начала месяца · факт и прогноз"
         }
     }
 
@@ -228,6 +230,10 @@ struct ForecastChart: View {
     @State private var pinned: Date?
     @State private var hover: Date?
 
+    private static let fundsTitle = "Остаток + доходы"
+    private static let outflowsTitle = "Расходы"
+    private static let outflowDash: [CGFloat] = [5, 3]
+
     init(forecast: Forecast, open: (() -> Void)? = nil) {
         self.forecast = forecast
         self.open = open
@@ -238,7 +244,8 @@ struct ForecastChart: View {
     init(month: Date, days: [MonthlyCashFlowDay], today: Date, shiftMonth: @escaping (Int) -> Void) {
         forecast = nil
         open = nil
-        self.month = Month(start: month, days: days, today: today, shift: shiftMonth)
+        self.month = Month(start: month, days: days, today: today, shift: shiftMonth,
+                           curve: MonthlyFlowCurve(start: month, days: days))
         timeline = days.map(\.plotDate)
     }
 
@@ -263,7 +270,7 @@ struct ForecastChart: View {
         if let month {
             VStack(alignment: .leading, spacing: 8) {
                 FinanceLayout.rowOnDesktop(spacing: 8) {
-                    SectionHeading("Доходы, расходы и остаток", subtitle: month.subtitle)
+                    SectionHeading("Хватит ли денег", subtitle: month.subtitle)
                     if !FinanceLayout.isPhone { Spacer(minLength: 8) }
                     HStack(spacing: 5) {
                         pagerButton(-1, previous: "Предыдущий месяц", next: "Следующий месяц") { month.shift(-1) }
@@ -277,9 +284,8 @@ struct ForecastChart: View {
                     .background(Palette.raised, in: RoundedRectangle(cornerRadius: 9))
                 }
                 HStack(spacing: 12) {
-                    legend("Доходы", tint: Palette.positive, isColumn: true)
-                    legend("Расходы", tint: Palette.negative, isColumn: true)
-                    legend("Свободный остаток", tint: Palette.accent)
+                    legend(Self.fundsTitle, tint: Palette.positive)
+                    legend(Self.outflowsTitle, tint: Palette.accent, dash: Self.outflowDash)
                 }
             }
         } else {
@@ -297,7 +303,7 @@ struct ForecastChart: View {
     private var chart: some View {
         Chart {
             if let month {
-                flowMarks(month.days)
+                flowMarks(month)
             } else if let forecast {
                 balanceMarks(forecast)
             }
@@ -360,11 +366,22 @@ struct ForecastChart: View {
                 }
             }
         }
-        .accessibilityLabel(month == nil ? "График прогнозируемого остатка по дням" : "Доходы, расходы и свободный остаток по дням месяца")
+        .accessibilityLabel(month == nil ? "График прогнозируемого остатка по дням" : "Начальный остаток с доходами и накопленные расходы")
     }
 
     private func date(at point: CGPoint, in frame: CGRect, proxy: ChartProxy) -> Date? {
-        guard frame.contains(point), let target = proxy.value(atX: point.x - frame.minX, as: Date.self) else { return nil }
+        guard frame.contains(point) else { return nil }
+        if let markers = month?.curve.markers {
+            let localPoint = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+            for marker in markers {
+                if let x = proxy.position(forX: marker.point.date),
+                   let y = proxy.position(forY: marker.point.funds),
+                   hypot(x - localPoint.x, y - localPoint.y) <= 10 {
+                    return marker.day.plotDate
+                }
+            }
+        }
+        guard let target = proxy.value(atX: point.x - frame.minX, as: Date.self) else { return nil }
         return timeline.min {
             abs($0.timeIntervalSince(target)) < abs($1.timeIntervalSince(target))
         }
@@ -404,52 +421,52 @@ struct ForecastChart: View {
     }
 
     @ChartContentBuilder
-    private func flowMarks(_ days: [MonthlyCashFlowDay]) -> some ChartContent {
+    private func flowMarks(_ month: Month) -> some ChartContent {
         let selectedDate = activeDate ?? defaultDate
-        ForEach(days) { day in
-            if day.income > 0 {
-                flowBar(day, title: "Доходы", value: wholeRubles(day.income), tint: Palette.positive)
-            }
-            if day.expense > 0 {
-                flowBar(day, title: "Расходы", value: -wholeRubles(day.expense), tint: Palette.negative)
-            }
+        ForEach(month.curve.points) { point in
+            fundsMark(at: point.date, amount: point.funds)
+            outflowsMark(at: point.date, amount: point.outflows)
         }
-        RuleMark(y: .value("Ноль", 0.0))
-            .foregroundStyle(Palette.faint)
-            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-        ForEach(days) { day in
-            LineMark(x: .value("Дата", day.plotDate), y: .value("Свободный остаток", wholeRubles(day.balance)))
-                .foregroundStyle(Palette.accent)
-                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                .interpolationMethod(.linear)
-        }
-        ForEach(days.filter { $0.shortfall > 0 || $0.accountShortfall > 0 }) { day in
-            PointMark(x: .value("Дата", day.plotDate), y: .value("Свободный остаток", wholeRubles(day.balance)))
-                .foregroundStyle(balanceTint(day))
-                .symbolSize(22)
-        }
-        if let day = days.first(where: { $0.plotDate == selectedDate }) {
+        if let day = month.days.first(where: { $0.plotDate == selectedDate }) {
             selectionRule(at: day.plotDate)
-            PointMark(x: .value("Выбранный день", day.plotDate), y: .value("Свободный остаток", wholeRubles(day.balance)))
-                .foregroundStyle(balanceTint(day))
-                .symbolSize(64)
+            PointMark(x: .value("Выбранный день", day.plotDate), y: .value(Self.fundsTitle, wholeRubles(day.fundsTotal)))
+                .foregroundStyle(Palette.positive)
+                .symbolSize(54)
+                .accessibilityHidden(true)
+            if day.fundsTotal != day.outflowTotal {
+                PointMark(x: .value("Выбранный день", day.plotDate), y: .value(Self.outflowsTitle, wholeRubles(day.outflowTotal)))
+                    .foregroundStyle(Palette.accent)
+                    .symbolSize(54)
+                    .accessibilityHidden(true)
+            }
+        }
+        ForEach(month.curve.markers) { marker in
+            PointMark(x: .value("Дата", marker.point.date), y: .value("Начало нехватки", marker.point.funds))
+                .foregroundStyle(Palette.negative)
+                .symbolSize(67)
+                .accessibilityLabel(fullDate(marker.day.date))
+                .accessibilityValue("Не хватает \(rub(marker.day.shortfall))")
         }
     }
 
-    private func flowBar(_ day: MonthlyCashFlowDay, title: String, value: Double, tint: Color) -> some ChartContent {
-        let halfWidth = day.end.timeIntervalSince(day.date) * 0.28
-        return RectangleMark(
-            xStart: .value("Начало столбца", day.plotDate.addingTimeInterval(-halfWidth)),
-            xEnd: .value("Конец столбца", day.plotDate.addingTimeInterval(halfWidth)),
-            yStart: .value(title, min(0, value)),
-            yEnd: .value(title, max(0, value))
+    private func fundsMark(at date: Date, amount: Double) -> some ChartContent {
+        LineMark(
+            x: .value("Дата", date), y: .value(Self.fundsTitle, amount),
+            series: .value("Линия", Self.fundsTitle)
         )
-        .foregroundStyle(tint.opacity(0.65))
+        .foregroundStyle(Palette.positive)
+        .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+        .interpolationMethod(.linear)
     }
 
-    private func balanceTint(_ day: MonthlyCashFlowDay) -> Color {
-        if day.shortfall > 0 { return Palette.negative }
-        return day.accountShortfall > 0 ? Palette.amber : Palette.accent
+    private func outflowsMark(at date: Date, amount: Double) -> some ChartContent {
+        LineMark(
+            x: .value("Дата", date), y: .value(Self.outflowsTitle, amount),
+            series: .value("Линия", Self.outflowsTitle)
+        )
+        .foregroundStyle(Palette.accent)
+        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: Self.outflowDash))
+        .interpolationMethod(.linear)
     }
 
     private func selectionRule(at date: Date) -> some ChartContent {
@@ -459,15 +476,19 @@ struct ForecastChart: View {
             .accessibilityHidden(true)
     }
 
-    private func legend(_ title: String, tint: Color, isColumn: Bool = false) -> some View {
+    private func legend(_ title: String, tint: Color, dash: [CGFloat] = []) -> some View {
         HStack(spacing: 5) {
-            Capsule().fill(tint.opacity(isColumn ? 0.55 : 1))
-                .frame(width: isColumn ? 5 : 12, height: isColumn ? 11 : 2)
+            Path { path in
+                path.move(to: CGPoint(x: 1, y: 2))
+                path.addLine(to: CGPoint(x: 17, y: 2))
+            }
+            .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: dash))
+            .frame(width: 18, height: 4)
+            .accessibilityHidden(true)
             Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.muted)
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var summary: some View {
@@ -498,29 +519,31 @@ struct ForecastChart: View {
                 dayPager(from: day.plotDate)
             }
 
-            HStack(alignment: .top, spacing: 8) {
-                dailyMetric("Доходы", amount: day.income, tint: Palette.positive)
-                dailyMetric("Расходы", amount: day.expense, tint: Palette.negative)
-                dailyMetric("Остаток на конец дня", amount: day.balance, tint: balanceTint(day))
-            }
-
             if day.shortfall > 0 {
-                dailyWarning("Не хватает \(rub(day.shortfall))", symbol: "exclamationmark.triangle", tint: Palette.negative)
-            } else if day.accountShortfall > 0 {
-                dailyWarning("Нужен перевод \(rub(day.accountShortfall))", symbol: "arrow.left.arrow.right", tint: Palette.amber)
+                Label("Не хватает \(rub(day.shortfall))", systemImage: "exclamationmark.circle")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(Palette.negative)
+            } else {
+                Text("Остаток \(rub(day.balance))")
+                    .font(.system(size: 19, weight: .semibold))
+                if day.accountShortfall > 0 {
+                    Label("Нужен перевод \(rub(day.accountShortfall))", systemImage: "arrow.left.arrow.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.amber)
+                }
             }
 
-            Text("С начала месяца · доходы \(rub(day.incomeTotal)) · расходы \(rub(day.expenseTotal))")
-                .foregroundStyle(Palette.muted)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 8) {
+                cumulativeMetric(Self.fundsTitle, amount: day.fundsTotal, tint: Palette.positive)
+                cumulativeMetric(Self.outflowsTitle, amount: day.outflowTotal, tint: Palette.accent)
+            }
         }
     }
 
-    private func dailyMetric(_ title: String, amount: Money, tint: Color) -> some View {
+    private func cumulativeMetric(_ title: String, amount: Money, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .foregroundStyle(Palette.muted)
-                .lineLimit(2, reservesSpace: FinanceLayout.isPhone)
                 .fixedSize(horizontal: false, vertical: true)
             Text(rub(amount))
                 .font(.system(size: 16, weight: .semibold))
@@ -530,12 +553,6 @@ struct ForecastChart: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-    }
-
-    private func dailyWarning(_ title: String, symbol: String, tint: Color) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(tint)
     }
 
     private func dayPager(from date: Date?) -> some View {
@@ -607,7 +624,7 @@ struct ForecastChart: View {
         guard let month else { return timeline.first }
         let upcoming = month.days.drop { $0.end <= month.today }
         let days = upcoming.isEmpty ? month.days[...] : upcoming
-        return (days.first { $0.shortfall > 0 } ?? days.first { $0.accountShortfall > 0 } ?? days.first)?.plotDate
+        return (days.first { $0.shortfall > 0 } ?? days.first)?.plotDate
     }
 
     private var chartDates: ClosedRange<Date> {
@@ -623,8 +640,8 @@ struct ForecastChart: View {
         let minimum: Double
         let maximum: Double
         if let days = month?.days {
-            minimum = min(0, wholeRubles(days.map(\.balance).min() ?? 0), -wholeRubles(days.map(\.expense).max() ?? 0))
-            maximum = max(0, wholeRubles(days.map(\.balance).max() ?? 0), wholeRubles(days.map(\.income).max() ?? 0))
+            minimum = min(0, wholeRubles(days.first?.openingBalance ?? 0))
+            maximum = max(0, wholeRubles(days.last?.fundsTotal ?? 0), wholeRubles(days.last?.outflowTotal ?? 0))
         } else {
             minimum = min(0, wholeRubles(forecast?.lowestBalance ?? 0))
             maximum = max(0, wholeRubles(forecast?.days.map(\.balance).max() ?? 0))
@@ -636,6 +653,9 @@ struct ForecastChart: View {
     private var tickDates: [Date] {
         let last = timeline.count - 1
         guard last > 3 else { return timeline }
+        if month != nil {
+            return stride(from: 0, to: last, by: 7).map { timeline[$0] }
+        }
         return [0, last / 4, last / 2, last * 3 / 4, last].map { timeline[$0] }
     }
 
@@ -650,6 +670,80 @@ struct ForecastChart: View {
         default:
             return number.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "ru_RU")))
         }
+    }
+}
+
+private struct MonthlyFlowCurve {
+    struct Point: Identifiable {
+        let date: Date
+        let funds: Double
+        let outflows: Double
+
+        var id: Date { date }
+
+        func between(_ next: Point, time: Double, weight: Double) -> Point {
+            Point(
+                date: date.addingTimeInterval(next.date.timeIntervalSince(date) * time),
+                funds: funds + (next.funds - funds) * weight,
+                outflows: outflows + (next.outflows - outflows) * weight
+            )
+        }
+    }
+
+    struct ShortfallMarker: Identifiable {
+        let point: Point
+        let day: MonthlyCashFlowDay
+
+        var id: Date { day.date }
+    }
+
+    private(set) var points: [Point] = []
+    private(set) var markers: [ShortfallMarker] = []
+
+    init(start: Date, days: [MonthlyCashFlowDay]) {
+        guard let first = days.first, let last = days.last else { return }
+        var previous = Point(date: start, funds: Double(first.openingBalance) / 100, outflows: 0)
+        var previousBalance = first.openingBalance
+        points.append(previous)
+        if previousBalance < 0, first.balance < 0 {
+            markers.append(ShortfallMarker(point: previous, day: first))
+        }
+        for day in days {
+            let next = Point(date: day.plotDate, funds: Double(day.fundsTotal) / 100, outflows: Double(day.outflowTotal) / 100)
+            if previous.funds != next.funds || previous.outflows != next.outflows {
+                let crossing = Self.crossing(from: previous, to: next, previousBalance: previousBalance, balance: day.balance)
+                let intermediate = Self.samples(from: previous, to: next, crossing: crossing)
+                points.append(contentsOf: intermediate)
+                if let crossing { markers.append(ShortfallMarker(point: crossing, day: day)) }
+            }
+            points.append(next)
+            previous = next
+            previousBalance = day.balance
+        }
+        points.append(Point(date: last.end, funds: previous.funds, outflows: previous.outflows))
+    }
+
+    private static func samples(from start: Point, to end: Point, crossing: Point?) -> [Point] {
+        let intervals = 12
+        var samples = (1..<intervals).map { index in
+            let time = Double(index) / Double(intervals)
+            // A common weight keeps the gap between the lines monotone throughout the transition.
+            return start.between(end, time: time, weight: (1 - cos(.pi * time)) / 2)
+        }
+        if let crossing, crossing.date > start.date && crossing.date < end.date {
+            samples.removeAll { $0.date == crossing.date }
+            samples.append(crossing)
+            samples.sort { $0.date < $1.date }
+        }
+        return samples
+    }
+
+    private static func crossing(from start: Point, to end: Point, previousBalance: Money, balance: Money) -> Point? {
+        guard previousBalance >= 0, balance < 0 else { return nil }
+        let weight = Double(previousBalance) / (Double(previousBalance) - Double(balance))
+        let time = acos(1 - 2 * weight) / .pi
+        let point = start.between(end, time: time, weight: weight)
+        return Point(date: point.date, funds: point.funds, outflows: point.funds)
     }
 }
 

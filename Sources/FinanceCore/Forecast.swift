@@ -9,11 +9,41 @@ public struct ForecastDay: Identifiable, Sendable, Equatable {
     public let accountBalances: [UUID: Money]
     let availableBeforeInterest: Money
     let projectedInterest: [UUID: Money]
+    let availableCashActivity: AvailableCashActivity
 
     public var isShortfall: Bool { balance < 0 }
 
     public var overdrawnAccountIDs: [UUID] {
         accountBalances.filter { $0.value < 0 }.map(\.key).sorted { $0.uuidString < $1.uuidString }
+    }
+}
+
+struct AvailableCashActivity: Sendable, Equatable {
+    private(set) var inflow: Int128 = 0
+    private(set) var outflow: Int128 = 0
+
+    mutating func record(_ change: Int128) {
+        inflow += max(0, change)
+        outflow -= min(0, change)
+    }
+
+    mutating func apply(
+        _ postings: [Posting], to balances: inout [UUID: Money], accountRules: [UUID: Bool]
+    ) {
+        var change: Int128 = 0
+        for posting in postings {
+            let before = balances[posting.accountID, default: 0]
+            let after = before + posting.amount
+            balances[posting.accountID] = after
+            if let included = accountRules[posting.accountID] {
+                change += Int128(Self.available(after, included: included)) - Int128(Self.available(before, included: included))
+            }
+        }
+        record(change)
+    }
+
+    static func available(_ balance: Money, included: Bool) -> Money {
+        included ? balance : min(0, balance)
     }
 }
 
@@ -57,6 +87,7 @@ public extension Ledger {
         var projectedInterest: [UUID: Money] = [:]
         let startingBalance = ledger.availableBalance(in: balances)
         let pending = ledger.scheduledEntries(from: today, through: last, calendar: calendar)
+        let accountRules = ledger.planningAccountRules
 
         var points: [ForecastDay] = []
         var safeDaily = max(0, startingBalance)
@@ -66,22 +97,21 @@ public extension Ledger {
             let date = calendar.startOfDay(for: day)
             var income: Money = 0
             var expense: Money = 0
+            var availableCashActivity = AvailableCashActivity()
 
             if offset > 0 {
                 for account in ledger.accounts where account.accruesDaily && !account.isArchived {
                     let start = calendar.startOfDay(for: account.interestStart)
                     guard date > start else { continue }
                     let interest = Ledger.dailyInterest(on: balances[account.id, default: 0], annualRate: account.annualRate)
-                    balances[account.id, default: 0] += interest
+                    availableCashActivity.apply([Posting(accountID: account.id, amount: interest)], to: &balances, accountRules: accountRules)
                     projectedInterest[account.id, default: 0] += interest
                     income += interest
                 }
             }
 
             for entry in pending[date, default: []] {
-                for posting in entry.postings {
-                    balances[posting.accountID, default: 0] += posting.amount
-                }
+                availableCashActivity.apply(entry.postings, to: &balances, accountRules: accountRules)
                 switch entry.kind {
                 case .income, .interest, .debtIn:
                     income += entry.amount
@@ -101,7 +131,8 @@ public extension Ledger {
             let availableBeforeInterest = ledger.availableBalance(in: balances, excluding: projectedInterest)
             points.append(ForecastDay(
                 date: date, balance: available, income: income, expense: expense, accountBalances: balances,
-                availableBeforeInterest: availableBeforeInterest, projectedInterest: projectedInterest
+                availableBeforeInterest: availableBeforeInterest, projectedInterest: projectedInterest,
+                availableCashActivity: availableCashActivity
             ))
             safeDaily = min(safeDaily, max(0, availableBeforeInterest / Money(offset + 1)))
         }
@@ -112,10 +143,14 @@ public extension Ledger {
         )
     }
 
+    internal var planningAccountRules: [UUID: Bool] {
+        Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.countsTowardFreeBalance) })
+    }
+
     private func availableBalance(in balances: [UUID: Money], excluding interest: [UUID: Money]) -> Money {
         accounts.reduce(into: 0) { total, account in
             let balance = balances[account.id, default: 0] - interest[account.id, default: 0]
-            total += account.countsTowardFreeBalance ? balance : min(0, balance)
+            total += AvailableCashActivity.available(balance, included: account.countsTowardFreeBalance)
         }
     }
 

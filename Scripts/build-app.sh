@@ -23,17 +23,21 @@ fi
 
 staging="$(mktemp -d "$project/.build/finances-app.XXXXXX")"
 app="$staging/Финансы.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "$bin_path/FinanceApp" "$app/Contents/MacOS/"
 cp Resources/Info.plist "$app/Contents/"
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
-if [[ -n "${FINANCES_UPDATE_REPOSITORY:-}" ]]; then
-    plutil -replace FinancesUpdateRepository -string "$FINANCES_UPDATE_REPOSITORY" "$app/Contents/Info.plist"
-fi
+
+# Keep both architectures and the vendor's framework symlinks and nested signatures.
+sparkle_artifacts=("$project"/.build/artifacts/*/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework)
+sparkle="${sparkle_artifacts[0]}"
+test -d "$sparkle"
+ditto --norsrc "$sparkle" "$app/Contents/Frameworks/Sparkle.framework"
+cp "$(dirname "$(dirname "$(dirname "$sparkle")")")/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 plutil -lint "$app/Contents/Info.plist"
 
 codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict --all-architectures "$app"
 
 destination="$project/Финансы.app"
 if [[ -e "$destination" || -L "$destination" ]]; then

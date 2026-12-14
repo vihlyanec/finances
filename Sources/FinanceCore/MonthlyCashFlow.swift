@@ -11,6 +11,12 @@ public struct MonthlyCashFlowDay: Identifiable, Sendable, Equatable {
     public let balance: Money
     /// The amount needed to bring every overdrawn account back to zero.
     public let accountShortfall: Money
+    /// Available funds carried in from before the first day of the month.
+    public let openingBalance: Money
+    /// The opening balance and all subsequent inflows into the available pool.
+    public let fundsTotal: Money
+    /// All outflows from the available pool since the start of the month.
+    public let outflowTotal: Money
 
     public var id: Date { date }
     public var shortfall: Money { Money(clamping: min(0, balance).magnitude) }
@@ -27,47 +33,55 @@ public extension Ledger {
         guard let period = calendar.dateInterval(of: .month, for: month) else { return [] }
 
         let today = calendar.startOfDay(for: now)
-        var actualByDay: [Date: (income: Money, expense: Money)] = [:]
-        var historicalPostings: [Date: [Posting]] = [:]
+        var actualByDay: [Date: [Entry]] = [:]
         for entry in entries {
             let date = calendar.startOfDay(for: entry.date)
             guard date >= period.start, date < period.end, date <= today else { continue }
-            // Transfers and allocations between accounts leave the total cash unchanged.
-            let postings = entry.postings
-            let amount = postings.reduce(Money(0)) { $0 + $1.amount }
-            actualByDay[date, default: (0, 0)].income += max(0, amount)
-            actualByDay[date, default: (0, 0)].expense -= min(0, amount)
-            if date < today {
-                historicalPostings[date, default: []].append(contentsOf: postings)
-            }
+            actualByDay[date, default: []].append(entry)
         }
 
         let forecastLength = calendar.dateComponents([.day], from: today, to: period.end).day ?? 0
         let upcoming = today < period.end
-            ? forecast(now: now, days: forecastLength + 1, calendar: calendar).days
-            : []
-        let forecastByDay = Dictionary(uniqueKeysWithValues: upcoming.lazy
+            ? forecast(now: now, days: forecastLength + 1, calendar: calendar)
+            : nil
+        let forecastDays = upcoming?.days ?? []
+        let forecastByDay = Dictionary(uniqueKeysWithValues: forecastDays.lazy
             .filter { $0.date >= period.start && $0.date < period.end }
             .map { ($0.date, $0) })
 
+        var recordedBalances = period.start <= today
+            ? balances(through: period.start.addingTimeInterval(-1), calendar: calendar)
+            : [:]
+        let openingBalance = forecastDays.last(where: { $0.date < period.start })?.balance
+            ?? availableBalance(in: recordedBalances)
+        let accountRules = planningAccountRules
         var days: [MonthlyCashFlowDay] = []
         var incomeTotal: Money = 0
         var expenseTotal: Money = 0
-        var historicalBalances = period.start < today
-            ? balances(through: period.start.addingTimeInterval(-1), calendar: calendar)
-            : [:]
+        var fundsTotal = Int128(openingBalance)
+        var outflowTotal: Int128 = 0
         var date = period.start
         while date < period.end, let end = calendar.dateInterval(of: .day, for: date)?.end {
             let projected = forecastByDay[date]
-            // Today's forecast includes only unsettled flows. Its recorded entries are in actualByDay.
-            let income = (actualByDay[date]?.income ?? 0) + (projected?.income ?? 0)
-            let expense = (actualByDay[date]?.expense ?? 0) + (projected?.expense ?? 0)
+            var activity = AvailableCashActivity()
+            var income = projected?.income ?? 0
+            var expense = projected?.expense ?? 0
+            for entry in actualByDay[date, default: []] {
+                let postings = entry.postings
+                let amount = postings.reduce(Money(0)) { $0 + $1.amount }
+                income += max(0, amount)
+                expense -= min(0, amount)
+                activity.apply(postings, to: &recordedBalances, accountRules: accountRules)
+            }
+            if date == today, let upcoming {
+                // Forecast starts from all recorded operations and any interest accrued since the ledger was saved.
+                activity.record(Int128(upcoming.startingBalance) - Int128(availableBalance(in: recordedBalances)))
+            }
+            fundsTotal += activity.inflow + (projected?.availableCashActivity.inflow ?? 0)
+            outflowTotal += activity.outflow + (projected?.availableCashActivity.outflow ?? 0)
             incomeTotal += income
             expenseTotal += expense
-            for posting in historicalPostings[date, default: []] {
-                historicalBalances[posting.accountID, default: 0] += posting.amount
-            }
-            let accountBalances = projected?.accountBalances ?? historicalBalances
+            let accountBalances = projected?.accountBalances ?? recordedBalances
             let accountShortfall = accountBalances.values.reduce(into: Int128.zero) { total, balance in
                 total -= Int128(min(0, balance))
             }
@@ -75,7 +89,9 @@ public extension Ledger {
                 date: date, end: end, incomeTotal: incomeTotal, expenseTotal: expenseTotal,
                 income: income, expense: expense,
                 balance: projected?.balance ?? availableBalance(in: accountBalances),
-                accountShortfall: Money(clamping: accountShortfall)
+                accountShortfall: Money(clamping: accountShortfall),
+                openingBalance: openingBalance, fundsTotal: Money(clamping: fundsTotal),
+                outflowTotal: Money(clamping: outflowTotal)
             ))
             date = end
         }

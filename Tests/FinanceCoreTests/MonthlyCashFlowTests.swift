@@ -81,15 +81,23 @@ private func date(_ year: Int, _ month: Int, _ day: Int) -> Date {
 
     #expect(first.balance == 1_800_000)
     #expect(first.incomeTotal == 0)
+    #expect(first.openingBalance == 1_800_000)
+    #expect(first.fundsTotal == 1_800_000)
+    #expect(first.outflowTotal == 0)
     #expect(payment.expense == 2_500_000)
+    #expect(payment.fundsTotal == 1_800_000)
+    #expect(payment.outflowTotal == 2_500_000)
     #expect(payment.balance == -700_000)
     #expect(payment.shortfall == 700_000)
     #expect(recovery.income == 900_000)
+    #expect(recovery.fundsTotal == 2_700_000)
+    #expect(recovery.outflowTotal == 2_500_000)
     #expect(recovery.balance == 200_000)
     #expect(recovery.shortfall == 0)
     #expect(localGap.balance == 100_000)
     #expect(localGap.shortfall == 0)
     #expect(localGap.accountShortfall == 100_000)
+    #expect(days.allSatisfy { $0.fundsTotal - $0.outflowTotal == $0.balance })
 }
 
 @Test func monthlyCashFlowUsesOpeningCashAndPostedTransfersForPastDays() throws {
@@ -111,10 +119,67 @@ private func date(_ year: Int, _ month: Int, _ day: Int) -> Date {
     #expect(purchase.balance == 1_000_000)
     #expect(purchase.shortfall == 0)
     #expect(purchase.accountShortfall == 0)
+    #expect(purchase.fundsTotal == 3_500_000)
+    #expect(purchase.outflowTotal == 2_500_000)
     #expect(transfer.income == 0)
     #expect(transfer.expense == 0)
     #expect(transfer.balance == 800_000)
+    #expect(transfer.fundsTotal == 3_500_000)
+    #expect(transfer.outflowTotal == 2_700_000)
     #expect(days.last?.balance == 800_000)
+}
+
+@Test func monthlyCashFlowCurvesShowEachMovementInTheAvailablePool() throws {
+    let main = Account(name: "Основной", openingBalance: 100_000)
+    let payments = Account(name: "Второй счёт", isSpendable: false, countsTowardFreeBalanceOverride: true)
+    let reserve = Account(name: "Резерв", openingBalance: 100_000, isSpendable: false)
+    var ledger = Ledger()
+    ledger.accounts = [main, payments, reserve]
+    try ledger.add(Entry(kind: .income, title: "Доход с распределением", amount: 20_000, date: date(2027, 1, 1),
+                         accountID: main.id, allocations: [Allocation(accountID: reserve.id, percent: 50)]))
+    try ledger.add(Entry(kind: .expense, title: "Оплата", amount: 25_000, date: date(2027, 1, 1), accountID: main.id))
+    try ledger.add(Entry(kind: .transfer, title: "Между доступными счетами", amount: 5_000, date: date(2027, 1, 1),
+                         accountID: main.id, destinationID: payments.id))
+    try ledger.add(Entry(kind: .transfer, title: "Пополнение резерва", amount: 20_000, date: date(2027, 1, 2),
+                         accountID: main.id, destinationID: reserve.id))
+    try ledger.add(Entry(kind: .transfer, title: "Из резерва", amount: 5_000, date: date(2027, 1, 3),
+                         accountID: reserve.id, destinationID: main.id))
+    try ledger.add(Entry(kind: .expense, title: "Перерасход из резерва", amount: 200_000, date: date(2027, 1, 4),
+                         accountID: reserve.id))
+    ledger.debts = [Debt(name: "Платёж по долгу", direction: .iOwe, amount: 30_000, date: date(2026, 12, 25),
+                         dueDate: date(2027, 1, 5), accountID: main.id)]
+
+    let days = ledger.monthlyCashFlow(for: date(2027, 1, 1), now: date(2027, 1, 1), calendar: flowCalendar)
+    #expect(days[0].openingBalance == 100_000)
+    #expect(days[0].fundsTotal == 110_000)
+    #expect(days[0].outflowTotal == 25_000)
+    #expect(days[0].incomeTotal == 20_000)
+    #expect(days[1].fundsTotal == 110_000)
+    #expect(days[1].outflowTotal == 45_000)
+    #expect(days[2].fundsTotal == 115_000)
+    #expect(days[2].outflowTotal == 45_000)
+    #expect(days[3].outflowTotal == 120_000)
+    #expect(days[3].shortfall == 5_000)
+    #expect(days[4].outflowTotal == 150_000)
+    #expect(days[4].shortfall == 35_000)
+    #expect(days.allSatisfy { $0.fundsTotal - $0.outflowTotal == $0.balance })
+}
+
+@Test func monthlyCashFlowCurvesIncludeAvailableInterestAndCanCarryAnExistingDeficit() {
+    let main = Account(name: "Проценты", openingBalance: 365_000, annualRate: 10,
+                       accruesDaily: true, interestStart: date(2027, 1, 1))
+    let deficit = Account(name: "Дефицит", openingBalance: -366_000, isSpendable: false)
+    let reserve = Account(name: "Резерв", openingBalance: 365_000, isSpendable: false,
+                          annualRate: 10, accruesDaily: true, interestStart: date(2027, 1, 1))
+    var ledger = Ledger()
+    ledger.accounts = [main, deficit, reserve]
+
+    let days = ledger.monthlyCashFlow(for: date(2027, 1, 1), now: date(2027, 1, 2), calendar: flowCalendar)
+    #expect(days[0].openingBalance == -1_000)
+    #expect(days[0].fundsTotal == -1_000)
+    #expect(days[1].fundsTotal == -900)
+    #expect(days[2].fundsTotal == -800)
+    #expect(days.allSatisfy { $0.outflowTotal == 0 && $0.fundsTotal == $0.balance })
 }
 
 @Test func monthlyCashFlowUsesRecordedEntriesForAPastLeapMonth() throws {

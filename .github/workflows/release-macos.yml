@@ -1,4 +1,4 @@
-name: Выпуск для macOS
+name: Проверка сборки macOS для выпуска
 
 on:
   push:
@@ -16,8 +16,6 @@ jobs:
   release:
     runs-on: xcode-27
     timeout-minutes: 30
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -39,16 +37,18 @@ jobs:
       - name: Собрать архив macOS
         env:
           FINANCES_BUILD_UNIVERSAL: '1'
-          FINANCES_UPDATE_REPOSITORY: ${{ github.repository }}
         run: |
           Scripts/build-app.sh
-          ditto -c -k --sequesterRsrc --keepParent 'Финансы.app' Finances-macOS.zip
+          cd "$RUNNER_TEMP"
+          ditto -c -k --sequesterRsrc --keepParent "$GITHUB_WORKSPACE/Финансы.app" Finances-macOS.zip
           shasum -a 256 Finances-macOS.zip > Finances-macOS.zip.sha256
 
-      - name: Опубликовать релиз
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          gh release create "$TAG" Finances-macOS.zip Finances-macOS.zip.sha256 \
-            --verify-tag --title "Финансы $TAG" --generate-notes
+      - name: Сохранить архив для подписи
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: finances-macos-universal
+          path: |
+            ${{ runner.temp }}/Finances-macOS.zip
+            ${{ runner.temp }}/Finances-macOS.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
