@@ -74,6 +74,78 @@ struct PlanDeletionButton<Label: View>: View {
     }
 }
 
+@MainActor
+struct OperationDeletionButton<Label: View>: View {
+    let entry: Entry
+    let store: AppStore
+    var onDelete: () -> Void = {}
+    @ViewBuilder var label: () -> Label
+
+    @State private var entryToDelete: Entry?
+    @State private var deletionError: String?
+
+    var body: some View {
+        Button(role: .destructive) { entryToDelete = entry } label: { label() }
+            .confirmationDialog("Удалить операцию «\(entryToDelete?.title ?? entry.title)»?", isPresented: Binding(
+                get: { entryToDelete != nil },
+                set: { if !$0 { entryToDelete = nil } }
+            ), titleVisibility: .visible, presenting: entryToDelete) { original in
+                Button("Удалить операцию", role: .destructive) { remove(original) }
+                Button("Отмена", role: .cancel) {}
+            } message: { original in
+                Text(consequences(of: original))
+            }
+            .alert("Не удалось удалить операцию", isPresented: Binding(
+                get: { deletionError != nil },
+                set: { if !$0 { deletionError = nil } }
+            )) {
+                Button("Закрыть", role: .cancel) { deletionError = nil }
+            } message: {
+                Text(deletionError ?? "")
+            }
+    }
+
+    private func consequences(of entry: Entry) -> String {
+        let postings = entry.postings
+        let effect: String
+        if entry.kind == .transfer, let destination = entry.destinationID {
+            let amount = rub(entry.amount)
+            effect = "Остаток счёта «\(accountName(entry.accountID))» увеличится на \(amount), а остаток счёта «\(accountName(destination))» уменьшится на ту же сумму."
+        } else if postings.count == 1, let posting = postings.first {
+            let account = accountName(posting.accountID)
+            if posting.amount < 0 {
+                effect = "Остаток счёта «\(account)» увеличится на \(rub(Money(clamping: posting.amount.magnitude)))."
+            } else {
+                effect = "Остаток счёта «\(account)» уменьшится на \(rub(posting.amount))."
+            }
+        } else {
+            effect = "Остатки всех затронутых счетов пересчитаются."
+        }
+
+        if store.book.plans.contains(where: { $0.id == entry.planID }) {
+            return effect + "\nФакт по связанному плану пересчитается."
+        }
+        if let debt = store.book.debts.first(where: { $0.id == entry.debtID }) {
+            return effect + (entry.kind == debt.direction.principalKind
+                ? "\nЗапись о долге сохранится." : "\nОстаток долга пересчитается.")
+        }
+        return effect
+    }
+
+    private func accountName(_ id: UUID) -> String {
+        store.book.accounts.first(where: { $0.id == id })?.name ?? "Счёт"
+    }
+
+    private func remove(_ entry: Entry) {
+        do {
+            try store.commitChanges { try $0.deleteEntry(entry.id, expecting: entry) }
+            onDelete()
+        } catch {
+            deletionError = error.localizedDescription
+        }
+    }
+}
+
 extension PlanRecurrence {
     var title: String {
         switch self {
@@ -704,7 +776,20 @@ struct OperationEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 7) {
-                if case let .editPlan(occurrence) = route {
+                if case let .editOperation(entry) = route {
+                    OperationDeletionButton(entry: entry, store: store, onDelete: { dismiss() }) {
+                        if FinanceLayout.isPhone {
+                            Label("Удалить", systemImage: "trash")
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(Palette.negative)
+                        } else {
+                            Label("Удалить", systemImage: "trash")
+                                .foregroundStyle(Palette.negative)
+                        }
+                    }
+                    .buttonStyle(FinanceButtonStyle())
+                    .accessibilityLabel("Удалить операцию")
+                } else if case let .editPlan(occurrence) = route {
                     PlanDeletionButton(occurrence: occurrence, store: store, onDelete: { dismiss() }) {
                         Label("Удалить", systemImage: "trash")
                             .foregroundStyle(Palette.negative)

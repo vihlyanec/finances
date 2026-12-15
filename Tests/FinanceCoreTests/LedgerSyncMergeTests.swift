@@ -51,6 +51,67 @@ private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
     #expect(merged.accountSidebarSettings?.groups.first?.name == "Основные карты")
 }
 
+@Test func syncingAMigratedGoalKeepsOfflineEditsAndMigratesItsBalanceOnce() throws {
+    let checking = Account(name: "Счёт")
+    let goal = Goal(name: "Поездка", target: 20_000, saved: 5_000)
+    var baseline = Ledger()
+    baseline.accounts = [checking]
+    baseline.goals = [goal]
+
+    var local = baseline
+    local.materializeGoalAccounts()
+    let savings = try #require(local.goals[0].savingsAccountID)
+    let expense = Entry(kind: .expense, title: "Расход", amount: 1_000, date: syncDate, accountID: savings)
+    try local.add(expense)
+
+    var remote = baseline
+    remote.goals[0].name = "Новая поездка"
+    remote.goals[0].target = 25_000
+    let income = Entry(kind: .income, title: "Доход", amount: 2_000, date: syncDate, accountID: checking.id)
+    try remote.add(income)
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: baseline)
+    #expect(merged.accounts.filter { $0.id == savings }.map(\.openingBalance) == [5_000])
+    #expect(merged.goals[0].name == "Новая поездка")
+    #expect(merged.goals[0].target == 25_000)
+    #expect(merged.goals[0].saved == 0)
+    #expect(merged.goalProgress(merged.goals[0], through: syncDate, calendar: syncCalendar) == 4_000)
+    #expect(Set(merged.entries.map(\.id)) == [expense.id, income.id])
+
+    let repeated = try Ledger.reconcilingSync(local: merged, remote: remote, baseline: baseline)
+    #expect(repeated == merged)
+}
+
+@Test func equivalentLegacyAndMigratedGoalsCanStartSyncWithoutABaseline() throws {
+    var legacy = Ledger()
+    legacy.goals = [Goal(name: "Поездка", target: 20_000, saved: 5_000)]
+    var migrated = legacy
+    migrated.materializeGoalAccounts()
+
+    #expect(try Ledger.preparingSync(local: migrated, hasLocalData: true, remote: legacy, baseline: nil) == migrated)
+    #expect(try Ledger.preparingSync(local: legacy, hasLocalData: true, remote: migrated, baseline: nil) == migrated)
+    #expect(try Ledger.preparingSync(local: Ledger(), hasLocalData: false, remote: legacy, baseline: nil) == migrated)
+
+    legacy.goals[0].target = 25_000
+    #expect(throws: LedgerSyncConflict.independentBooks) {
+        try Ledger.preparingSync(local: migrated, hasLocalData: true, remote: legacy, baseline: nil)
+    }
+}
+
+@Test func goalMigrationDoesNotHideConflictingOfflineEdits() throws {
+    var baseline = Ledger()
+    baseline.goals = [Goal(name: "Поездка", target: 20_000, saved: 5_000)]
+    var local = baseline
+    local.materializeGoalAccounts()
+    local.goals[0].target = 25_000
+    var remote = baseline
+    remote.goals[0].target = 30_000
+
+    #expect(throws: LedgerSyncConflict.overlappingChange(section: "Цели")) {
+        try Ledger.reconcilingSync(local: local, remote: remote, baseline: baseline)
+    }
+}
+
 @Test func syncPreservesAccountMovesAlongsideChangesOnAnotherDevice() throws {
     let base = Ledger.starter(now: syncDate)
     let main = base.accounts[0]
@@ -160,6 +221,71 @@ private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
     }
     #expect(local.entries[0].amount == 12_000)
     #expect(remote.entries[0].amount == 14_000)
+}
+
+@Test func deletingAnOperationWinsOverAnOfflineEditWithoutDroppingOtherChanges() throws {
+    var baseline = Ledger()
+    let account = Account(name: "Счёт", openingBalance: 20_000)
+    baseline.accounts = [account]
+    let expense = Entry(kind: .expense, title: "Расход", amount: 5_000, date: syncDate, accountID: account.id)
+    try baseline.add(expense)
+
+    var local = baseline
+    try local.deleteEntry(expense.id)
+    var remote = baseline
+    remote.entries[0].amount = 6_000
+    let income = Entry(kind: .income, title: "Доход", amount: 2_000, date: syncDate, accountID: account.id)
+    try remote.add(income)
+
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: baseline)
+    #expect(merged.entries == [income])
+    #expect(merged.balances(through: syncDate, calendar: syncCalendar)[account.id] == 22_000)
+    #expect(try Ledger.reconcilingSync(local: remote, remote: local, baseline: baseline) == merged)
+}
+
+@Test func syncRemembersBothDeletionsWhenAnOlderClientOmitsTheMetadata() throws {
+    var baseline = Ledger.starter(now: syncDate)
+    let account = baseline.accounts[0].id
+    let one = Entry(kind: .expense, title: "Первый", amount: 1_000, date: syncDate, accountID: account)
+    let two = Entry(kind: .expense, title: "Второй", amount: 2_000, date: syncDate, accountID: account)
+    try baseline.add(one)
+    try baseline.add(two)
+
+    var local = baseline
+    try local.deleteEntry(one.id)
+    var remote = baseline
+    try remote.deleteEntry(two.id)
+    let merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: baseline)
+    #expect(merged.entries.isEmpty)
+    #expect(try Ledger.preparingSync(local: merged, hasLocalData: true, remote: baseline, baseline: nil) == merged)
+
+    // The old application decodes and rewrites just the ordinary ledger fields.
+    var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(merged)) as? [String: Any])
+    fields.removeValue(forKey: "deletedEntryIDs")
+    let legacy = try JSONDecoder().decode(Ledger.self, from: JSONSerialization.data(withJSONObject: fields))
+    var stale = legacy
+    try stale.add(one)
+    try stale.add(two)
+    #expect(try Ledger.reconcilingSync(local: legacy, remote: stale, baseline: merged) == merged)
+}
+
+@Test func aDeletedInterestEntryDoesNotReturnUnderALegacyRandomID() throws {
+    var baseline = Ledger()
+    let account = Account(name: "Резерв", openingBalance: 365_000, annualRate: 10,
+                          accruesDaily: true, interestStart: syncDate)
+    baseline.accounts = [account]
+    let next = syncCalendar.date(byAdding: .day, value: 1, to: syncDate)!
+    baseline.accrueInterest(through: next, calendar: syncCalendar)
+    baseline.entries[0].id = UUID()
+    var local = baseline
+    try local.deleteEntry(baseline.entries[0].id, calendar: syncCalendar)
+    var remote = baseline
+    remote.entries[0].id = UUID()
+
+    var merged = try Ledger.reconcilingSync(local: local, remote: remote, baseline: baseline)
+    merged.accrueInterest(through: next, calendar: syncCalendar)
+    #expect(merged.entries.isEmpty)
+    #expect(merged.balances(through: next, calendar: syncCalendar)[account.id] == account.openingBalance)
 }
 
 @Test func syncRejectsConcurrentRepaymentsThatWouldExceedTheDebt() throws {

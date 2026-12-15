@@ -9,6 +9,7 @@ public struct Ledger: Codable, Sendable, Equatable {
     public var debts: [Debt] = []
     public var allocations: [Allocation] = []
     public var accountSidebarSettings: AccountSidebarSettings?
+    var deletedEntryIDs: [UUID]?
 
     public init() {}
 
@@ -46,6 +47,77 @@ public struct Ledger: Codable, Sendable, Equatable {
         return max(0, debt.amount - installments)
     }
 
+    public func debtPrincipal(for debt: Debt) -> Entry? {
+        entries.first { $0.debtID == debt.id && $0.kind == debt.direction.principalKind }
+    }
+
+    /// Saves the loan and optionally records its principal. The repayment account and past repayments are independent.
+    public mutating func saveDebt(
+        _ debt: Debt, principalAccountID: UUID?, expecting original: Debt? = nil,
+        expectingPrincipal originalPrincipal: Entry? = nil, now: Date = .now, calendar: Calendar = .current
+    ) throws {
+        let index = debts.firstIndex { $0.id == debt.id }
+        let existing = index.map { debts[$0] }
+        guard existing == original else { throw DebtEditError.changed }
+        let linkedEntries = entries.filter { $0.debtID == debt.id }
+        let direction = existing?.direction ?? debt.direction
+        let principals = linkedEntries.filter { $0.kind == direction.principalKind }
+        guard principals.count <= 1 else { throw DebtEditError.multiplePrincipals }
+        let principal = principals.first
+        guard principal == originalPrincipal else { throw DebtEditError.changed }
+        guard linkedEntries.isEmpty || direction == debt.direction else { throw DebtEditError.direction }
+        guard Self.validAmount(debt.amount) else { throw LedgerError.amount }
+        guard !debt.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LedgerError.title }
+        guard debt.date.timeIntervalSinceReferenceDate.isFinite,
+              debt.dueDate?.timeIntervalSinceReferenceDate.isFinite != false else { throw DebtEditError.date }
+
+        let day = calendar.startOfDay(for: debt.date)
+        if let dueDate = debt.dueDate, calendar.startOfDay(for: dueDate) < day { throw DebtEditError.date }
+        if principalAccountID != nil, day > calendar.startOfDay(for: now) { throw DebtEditError.futurePrincipal }
+        if let accountID = debt.accountID {
+            guard accounts.contains(where: { $0.id == accountID }) else { throw LedgerError.account }
+            try validateActiveAccounts([accountID], preserving: Set(existing.flatMap(\.accountID).map { [$0] } ?? []))
+        }
+
+        var repaid: Int128 = 0
+        for payment in linkedEntries where payment.kind == debt.direction.repaymentKind {
+            guard calendar.startOfDay(for: payment.date) >= day else { throw DebtEditError.repaymentBeforePrincipal }
+            repaid += Int128(payment.amount)
+        }
+        guard repaid <= Int128(debt.amount) else { throw DebtEditError.repaidAmount }
+
+        var updated = self
+        if let index {
+            updated.debts[index] = debt
+        } else {
+            updated.debts.append(debt)
+        }
+        if let accountID = principalAccountID {
+            let entry = Entry(
+                id: principal?.id ?? nextDebtPrincipalID(debt.id), kind: debt.direction.principalKind,
+                title: debt.name, amount: debt.amount, date: debt.date, accountID: accountID,
+                debtID: debt.id, note: debt.note
+            )
+            try updated.add(entry, calendar: calendar)
+        } else if let principal {
+            try updated.deleteEntry(principal.id, expecting: principal, calendar: calendar)
+        }
+        self = updated
+    }
+
+    private func nextDebtPrincipalID(_ debtID: UUID) -> UUID {
+        // Two offline devices recording the same principal use the same ID. Re-enabling a deleted
+        // principal uses a new deterministic generation so the old deletion remains authoritative.
+        let deleted = Set(deletedEntryIDs ?? [])
+        var generation = 0
+        var id = Self.debtPrincipalEntryID(debtID: debtID, generation: generation)
+        while deleted.contains(id) {
+            generation += 1
+            id = Self.debtPrincipalEntryID(debtID: debtID, generation: generation)
+        }
+        return id
+    }
+
     public mutating func updateAccount(_ account: Account, through date: Date = Date()) {
         guard let index = accounts.firstIndex(where: { $0.id == account.id }) else {
             accounts.append(account)
@@ -71,6 +143,7 @@ public struct Ledger: Codable, Sendable, Equatable {
     }
 
     public mutating func add(_ entry: Entry, calendar: Calendar = .current) throws {
+        guard deletedEntryIDs?.contains(entry.id) != true else { throw LedgerError.deletedEntry }
         let existingIndex = entries.firstIndex { $0.id == entry.id }
         try validateActiveAccounts(entry.linkedAccountIDs, preserving: existingIndex.map { entries[$0].linkedAccountIDs } ?? [])
         if entry.kind == .adjustment {
@@ -141,6 +214,29 @@ public struct Ledger: Codable, Sendable, Equatable {
         } else {
             entries.append(entry)
         }
+    }
+
+    /// Removes the recorded operation and all its postings while keeping any linked plan, goal, or debt.
+    public mutating func deleteEntry(_ id: UUID, expecting expected: Entry? = nil, calendar: Calendar = .current) throws {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              expected.map({ entries[index] == $0 }) ?? true else { throw LedgerError.changedEntry }
+
+        let removed = entries.remove(at: index)
+        var deleted = Set(deletedEntryIDs ?? [])
+        deleted.insert(id)
+        if removed.kind == .interest {
+            deleted.insert(Self.interestDeletionID(accountID: removed.accountID, date: removed.date))
+            if let accountIndex = accounts.firstIndex(where: { $0.id == removed.accountID }) {
+                // Older ledgers derive the accrual cursor from the last recorded interest.
+                // Keep that boundary when deleting its entry so past days are not replayed.
+                let day = calendar.startOfDay(for: removed.date)
+                let lastPosting = entries.lazy.filter { $0.kind == .interest && $0.accountID == removed.accountID }
+                    .map { calendar.startOfDay(for: $0.date) }.max() ?? day
+                let cursor = accounts[accountIndex].interestProcessedThrough ?? lastPosting
+                accounts[accountIndex].interestProcessedThrough = max(cursor, day)
+            }
+        }
+        deletedEntryIDs = deleted.sorted { $0.uuidString < $1.uuidString }
     }
 
     public mutating func add(_ plan: Plan, calendar: Calendar = .current) throws {
@@ -268,6 +364,7 @@ public struct Ledger: Codable, Sendable, Equatable {
     public mutating func accrueInterest(through date: Date = Date(), calendar: Calendar = .current) {
         let today = calendar.startOfDay(for: date)
         let dailyEntries = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.date) }
+        let deleted = Set(deletedEntryIDs ?? [])
         for index in accounts.indices {
             let account = accounts[index]
             guard !account.isArchived, account.accruesDaily, account.annualRate.isFinite, account.annualRate > 0 else { continue }
@@ -288,10 +385,12 @@ public struct Ledger: Codable, Sendable, Equatable {
             while day < today, let next = calendar.date(byAdding: .day, value: 1, to: day) {
                 let interest = Self.dailyInterest(on: currentBalance, annualRate: account.annualRate)
                 if interest > 0 {
-                    entries.append(Entry(id: Self.interestEntryID(accountID: account.id, date: next, calendar: calendar),
-                                         kind: .interest, title: "Процент на остаток", amount: interest,
-                                         date: next, accountID: account.id))
-                    currentBalance += interest
+                    let id = Self.interestEntryID(accountID: account.id, date: next, calendar: calendar)
+                    if !deleted.contains(id) && (deleted.isEmpty || !deleted.contains(Self.interestDeletionID(accountID: account.id, date: next))) {
+                        entries.append(Entry(id: id, kind: .interest, title: "Процент на остаток", amount: interest,
+                                             date: next, accountID: account.id))
+                        currentBalance += interest
+                    }
                 }
                 for entry in dailyEntries[next, default: []] {
                     currentBalance += entry.postings.filter { $0.accountID == account.id }.reduce(0) { $0 + $1.amount }
@@ -383,7 +482,7 @@ public struct Ledger: Codable, Sendable, Equatable {
 public enum LedgerError: LocalizedError {
     case amount, title, account, transfer, category, allocation, plan, planOccurrence
     case completedPlanOccurrence, skippedPlanOccurrence, debt, repayment, goal, goalContribution
-    case deletedPlanOccurrence
+    case deletedPlanOccurrence, changedEntry, deletedEntry
 
     public var errorDescription: String? {
         switch self {
@@ -398,10 +497,28 @@ public enum LedgerError: LocalizedError {
         case .completedPlanOccurrence: "Этот план уже выполнен."
         case .skippedPlanOccurrence: "Восстановите пропущенный план, чтобы записать факт."
         case .deletedPlanOccurrence: "Этот повтор плана удалён."
+        case .changedEntry: "Операция изменилась или уже удалена. Обновите список операций."
+        case .deletedEntry: "Эта операция уже удалена."
         case .debt: "Свяжите операцию с существующим долгом."
         case .repayment: "Сумма погашения превышает остаток долга."
         case .goal: "Выберите существующую цель."
         case .goalContribution: "Сумма для цели превышает доступную долю дохода или безопасный лимит."
+        }
+    }
+}
+
+enum DebtEditError: LocalizedError, Equatable {
+    case changed, multiplePrincipals, direction, date, futurePrincipal, repaymentBeforePrincipal, repaidAmount
+
+    var errorDescription: String? {
+        switch self {
+        case .changed: "Долг или операция займа изменились. Откройте долг заново."
+        case .multiplePrincipals: "У этого долга несколько операций займа. Проверьте записи в разделе «Операции»."
+        case .direction: "Направление долга нельзя изменить, пока с ним связаны операции."
+        case .date: "Укажите дату займа. Срок возврата должен быть в этот день или позже."
+        case .futurePrincipal: "Для записи операции выберите сегодня или прошедшую дату займа."
+        case .repaymentBeforePrincipal: "Дата займа должна быть в день первого возврата или раньше."
+        case .repaidAmount: "Сумма займа меньше уже возвращённой суммы."
         }
     }
 }

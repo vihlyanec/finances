@@ -173,7 +173,9 @@ final class AppStore: ObservableObject {
 
     func setDemo(_ value: Bool) {
         guard value != isDemo else { return }
-        book = value ? .demo() : personalBook
+        var next = value ? Ledger.demo() : personalBook
+        next.materializeGoalAccounts()
+        book = next
         isDemo = value
     }
 
@@ -182,6 +184,7 @@ final class AppStore: ObservableObject {
         if !Calendar.current.isDate(now, inSameDayAs: today) { today = now }
         guard !isDemo, !loadFailed else { return }
         var updated = book
+        updated.materializeGoalAccounts()
         updated.accrueInterest(through: now)
         guard updated != book else { return }
         commit { $0 = updated }
@@ -272,9 +275,10 @@ final class AppStore: ObservableObject {
                     continue
                 }
 
-                let merged = personalBook == local
+                var merged = personalBook == local
                     ? result.ledger
                     : try Ledger.reconcilingSync(local: personalBook, remote: result.ledger, baseline: local)
+                merged.materializeGoalAccounts()
                 if merged != personalBook || !hasSavedPersonalBook {
                     if baseline == nil && hasSavedPersonalBook {
                         let backup = persistence.url.deletingLastPathComponent()

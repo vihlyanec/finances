@@ -48,12 +48,12 @@ public enum StatementImportError: LocalizedError {
 }
 
 public extension Ledger {
-    /// Rows identifiable by their source document and anchor, even after editing the saved operation.
+    /// Rows identifiable by their source document and anchor, even after editing or deleting the operation.
     func statementPreviouslyImportedIndexes(
         rows: [StatementTransaction], accountID: UUID, sourceFingerprint: String
     ) -> Set<Int> {
         guard let source = StatementSource(accountID: accountID, fingerprint: sourceFingerprint) else { return [] }
-        let existing = Set(entries.map(\.id))
+        let existing = Set(entries.map(\.id)).union(deletedEntryIDs ?? [])
         return Set(rows.lazy.filter { existing.contains(source.entryID(for: $0.sourceIndex)) }.map(\.sourceIndex))
     }
 

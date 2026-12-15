@@ -176,7 +176,7 @@ struct LibraryScreen: View {
             Text("Операция").frame(maxWidth: .infinity, alignment: .leading)
             Text("Счёт").frame(width: 168, alignment: .leading)
             Text("Сумма").frame(width: 125, alignment: .trailing)
-            Color.clear.frame(width: 22, height: 1)
+            Color.clear.frame(width: 54, height: 1)
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(Palette.muted)
@@ -230,6 +230,16 @@ struct LibraryScreen: View {
                     Color.clear.frame(width: 22, height: 1)
                         .accessibilityHidden(true)
                 }
+
+                OperationDeletionButton(entry: entry, store: store, onDelete: { expandedEntries.remove(entry.id) }) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Palette.muted)
+                        .frame(width: FinanceLayout.isPhone ? 44 : 22, height: FinanceLayout.isPhone ? 44 : 26)
+                }
+                .buttonStyle(LibraryRowButtonStyle())
+                .accessibilityLabel("Удалить операцию «\(entry.title)»")
+                .help("Удалить операцию")
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 34)
@@ -953,7 +963,7 @@ struct LibraryScreen: View {
         let current = book.goalProgress(goal)
         let progress = goal.target > 0 ? min(1, max(0, Double(current) / Double(goal.target))) : 0
         let tint = Palette.color(goal.color)
-        return Button { activeSheet = .goal(goal) } label: {
+        let edit = Button { activeSheet = .goal(goal) } label: {
             if FinanceLayout.isPhone {
                 HStack(spacing: 10) {
                     Glyph(goal.icon, tint: tint, size: 32)
@@ -1014,8 +1024,25 @@ struct LibraryScreen: View {
                 .contentShape(.rect)
             }
         }
-        .buttonStyle(LibraryRowButtonStyle())
-        .accessibilityHint("Изменить цель")
+        return FinanceLayout.rowOnDesktop(spacing: 0, alignment: .center) {
+            edit.buttonStyle(LibraryRowButtonStyle())
+                .accessibilityHint("Изменить цель")
+            LibraryAction("Потратить", symbol: "arrow.up.right") { spendFromGoal(goal) }
+                .accessibilityLabel("Потратить с цели «\(goal.name)»")
+                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
+                .padding(.trailing, 12)
+                .padding(.bottom, FinanceLayout.isPhone ? 8 : 0)
+        }
+    }
+
+    private func spendFromGoal(_ goal: Goal) {
+        if let account = book.goalSpendingAccount(for: goal) {
+            openEditor(.new(kind: .expense, accountID: account.id))
+            return
+        }
+        var accountID: UUID?
+        guard store.commit({ accountID = try $0.ensureGoalAccount(goal.id) }), let accountID else { return }
+        openEditor(.new(kind: .expense, accountID: accountID))
     }
 
     // MARK: Debts

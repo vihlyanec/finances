@@ -52,13 +52,21 @@ struct LibraryForm: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: LibraryDraft
+    @State private var originalPrincipal: Entry?
     @State private var error: String?
     @FocusState private var focusName: Bool
 
     init(sheet: LibrarySheet, store: AppStore) {
         self.sheet = sheet
         self.store = store
-        _draft = State(initialValue: LibraryDraft(sheet, book: store.book))
+        let principal: Entry?
+        if case let .debt(debt?) = sheet {
+            principal = store.book.debtPrincipal(for: debt)
+        } else {
+            principal = nil
+        }
+        _originalPrincipal = State(initialValue: principal)
+        _draft = State(initialValue: LibraryDraft(sheet, book: store.book, principal: principal))
     }
 
     var body: some View {
@@ -131,7 +139,7 @@ struct LibraryForm: View {
             switch sheet {
             case .account(let account): accountFields(account)
             case .reconcile(let account): reconcileFields(account)
-            case .goal: goalFields
+            case .goal(let goal): goalFields(goal)
             case .debt(let debt): debtFields(debt)
             case .debtPayment(let debt): paymentFields(debt)
             case .category(let category): categoryFields(category)
@@ -190,17 +198,26 @@ struct LibraryForm: View {
         }
     }
 
-    private var goalFields: some View {
-        VStack(alignment: .leading, spacing: 9) {
+    private func goalFields(_ goal: Goal?) -> some View {
+        let dedicated = store.book.accounts.first { $0.id == goal?.savingsAccountID }
+        return VStack(alignment: .leading, spacing: 9) {
             nameField("Название", placeholder: "Например, Отпуск")
             HStack(alignment: .top, spacing: 12) {
                 amountField("Сколько нужно", value: $draft.amount)
-                if draft.accountID == nil {
+                if dedicated == nil && draft.accountID == nil {
                     amountField("Уже накоплено", value: $draft.secondAmount)
                 }
             }
-            accountPicker("Счёт для накоплений", noAccount: "Учитывать вручную")
-            if let accountID = draft.accountID {
+            if let dedicated {
+                balancePanel(dedicated.name, label: "Счёт цели", value: rub(store.book.balance(for: dedicated.id)),
+                             symbol: dedicated.icon)
+                if goal?.accountID != nil {
+                    accountPicker("Дополнительный счёт", noAccount: "Только счёт цели")
+                }
+            } else {
+                accountPicker("Счёт цели", noAccount: "Создать отдельный счёт")
+            }
+            if dedicated == nil, let accountID = draft.accountID {
                 Text("На привязанном счёте · \(rub(store.book.balance(for: accountID)))")
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
@@ -221,16 +238,19 @@ struct LibraryForm: View {
             nameField("Кто и за что", placeholder: "Например, Алексей · техника")
             HStack(alignment: .top, spacing: 12) {
                 amountField("Первоначальная сумма", value: $draft.amount)
-                    .disabled(locked)
                 dateField("Дата займа", value: $draft.date)
-                    .disabled(locked)
             }
             dateToggle("Указать дату возврата", date: $draft.dueDate)
             accountPicker("Счёт для возврата", noAccount: "Без привязки")
-            if debt == nil && draft.accountID != nil {
-                Toggle(draft.direction == .owedToMe ? "Списать сумму займа со счёта" : "Зачислить сумму займа на счёт", isOn: $draft.recordPrincipal)
+            if originalPrincipal == nil {
+                Toggle(draft.direction == .owedToMe ? "Списать сумму займа со счёта" : "Зачислить сумму займа на счёт",
+                       isOn: principalRecording)
                     .toggleStyle(.switch)
                     .tint(Palette.accent)
+            }
+            if draft.recordPrincipal {
+                accountPicker(draft.direction == .owedToMe ? "Счёт списания займа" : "Счёт зачисления займа",
+                              noAccount: "Выберите счёт", selection: $draft.principalAccountID)
             }
             if draft.accountID != nil && draft.hasDueDate {
                 Text("Остаток долга появится в прогнозе к указанной дате.")
@@ -238,6 +258,18 @@ struct LibraryForm: View {
             }
             notesField
         }
+    }
+
+    private var principalRecording: Binding<Bool> {
+        Binding(get: { draft.recordPrincipal }, set: { recordsPrincipal in
+            draft.recordPrincipal = recordsPrincipal
+            if recordsPrincipal, draft.principalAccountID == nil {
+                let accounts = store.book.activeAccounts
+                draft.principalAccountID = accounts.first { $0.id == draft.accountID }?.id
+                    ?? accounts.first(where: \.isSpendable)?.id
+                    ?? accounts.first?.id
+            }
+        })
     }
 
     private func paymentFields(_ debt: Debt) -> some View {
@@ -318,11 +350,12 @@ struct LibraryForm: View {
         .font(.system(size: 12))
     }
 
-    private func accountPicker(_ title: String, noAccount: String) -> some View {
-        fieldWrap(title) {
+    private func accountPicker(_ title: String, noAccount: String, selection: Binding<UUID?>? = nil) -> some View {
+        let selection = selection ?? $draft.accountID
+        return fieldWrap(title) {
             FinanceSelect(
-                selection: $draft.accountID,
-                choices: [FinanceOption(nil as UUID?, title: noAccount)] + store.book.selectableAccounts(including: draft.accountID).map {
+                selection: selection,
+                choices: [FinanceOption(nil as UUID?, title: noAccount)] + store.book.selectableAccounts(including: selection.wrappedValue).map {
                     FinanceOption(Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color))
                 },
                 placeholder: noAccount,
@@ -489,8 +522,11 @@ struct LibraryForm: View {
             guard !draft.hasDueDate || calendar.startOfDay(for: draft.dueDate) >= calendar.startOfDay(for: draft.date) else {
                 throw LibraryIssue("Дата возврата должна быть в день займа или позже.")
             }
-            if draft.recordPrincipal && draft.accountID != nil && calendar.startOfDay(for: draft.date) > calendar.startOfDay(for: .now) {
-                throw LibraryIssue("Для записи операции выберите сегодня или прошедшую дату займа.")
+            if draft.recordPrincipal {
+                guard draft.principalAccountID != nil else { throw LibraryIssue("Выберите счёт для операции займа.") }
+                if calendar.startOfDay(for: draft.date) > calendar.startOfDay(for: .now) {
+                    throw LibraryIssue("Для записи операции выберите сегодня или прошедшую дату займа.")
+                }
             }
         case .debtPayment(let debt):
             guard let amount = readMoney(draft.amount), amount > 0,
@@ -545,7 +581,7 @@ struct LibraryForm: View {
                 accountID: draft.accountID, date: draft.hasDueDate ? draft.dueDate : nil,
                 icon: draft.icon, color: draft.color, savingsAccountID: original?.savingsAccountID
             )
-            book.goals.upsert(goal)
+            try book.saveGoal(goal, expecting: original)
         case .debt(let original):
             guard let amount = readMoney(draft.amount) else { throw LedgerError.amount }
             let debt = Debt(
@@ -553,10 +589,8 @@ struct LibraryForm: View {
                 amount: amount, date: draft.date, dueDate: draft.hasDueDate ? draft.dueDate : nil,
                 note: note, accountID: draft.accountID
             )
-            book.debts.upsert(debt)
-            if original == nil, draft.recordPrincipal, let accountID = debt.accountID {
-                try book.add(Entry(kind: debt.direction.principalKind, title: debt.name, amount: debt.amount, date: debt.date, accountID: accountID, debtID: debt.id, note: debt.note))
-            }
+            try book.saveDebt(debt, principalAccountID: draft.recordPrincipal ? draft.principalAccountID : nil,
+                              expecting: original, expectingPrincipal: originalPrincipal)
         case .debtPayment(let debt):
             guard let amount = readMoney(draft.amount), let accountID = draft.accountID else { throw LedgerError.amount }
             try book.add(Entry(kind: debt.direction.repaymentKind, title: "Возврат · \(debt.name)", amount: amount, date: draft.date, accountID: accountID, debtID: debt.id, note: note))
@@ -593,6 +627,7 @@ private struct LibraryDraft {
     var accruesDaily = false
     var hasDueDate = false
     var recordPrincipal = false
+    var principalAccountID: UUID?
     var kind = CategoryKind.expense
     var direction = DebtDirection.owedToMe
     var accountID: UUID?
@@ -601,7 +636,7 @@ private struct LibraryDraft {
 
     var cleanedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    init(_ sheet: LibrarySheet, book: Ledger) {
+    init(_ sheet: LibrarySheet, book: Ledger, principal: Entry?) {
         switch sheet {
         case .account(let account):
             name = account?.name ?? ""
@@ -628,6 +663,8 @@ private struct LibraryDraft {
             note = debt?.note ?? ""
             direction = debt?.direction ?? .owedToMe
             accountID = debt?.accountID
+            recordPrincipal = principal != nil
+            principalAccountID = principal?.accountID
             date = debt?.date ?? date
             hasDueDate = debt?.dueDate != nil
             dueDate = debt?.dueDate ?? dueDate

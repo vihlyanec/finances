@@ -35,6 +35,30 @@ import Testing
     #expect(ledger.entries.count == 2)
 }
 
+@Test func statementRetrySkipsDeletedRowsAndStillImportsNewRows() throws {
+    let account = Account(name: "Текущий счёт", openingBalance: 50_000)
+    let date = statementTestDate()
+    let rows = [statementTestRow(1, on: date), statementTestRow(2, on: date)]
+    let fingerprint = "statement-with-deletion"
+    var ledger = Ledger()
+    ledger.accounts = [account]
+    try ledger.importStatement(
+        rows: rows, accountID: account.id, sourceFingerprint: fingerprint, selectedIndexes: [1], through: date
+    )
+    let removed = try #require(ledger.entries.first)
+    try ledger.deleteEntry(removed.id)
+    #expect(ledger.balance(for: account.id, through: date) == 50_000)
+    #expect(ledger.statementPreviouslyImportedIndexes(rows: rows, accountID: account.id, sourceFingerprint: fingerprint) == [1])
+
+    let added = try ledger.importStatement(
+        rows: rows, accountID: account.id, sourceFingerprint: fingerprint,
+        selectedIndexes: [1, 2], allowPossibleDuplicates: true, through: date
+    )
+    #expect(added == 1)
+    #expect(ledger.entries.first?.id != removed.id)
+    #expect(ledger.balance(for: account.id, through: date) == 25_675)
+}
+
 @Test func statementPossibleDuplicatesHaveOneToOneMatchesAndAllowDeliberateImport() throws {
     var ledger = Ledger()
     let account = Account(name: "Импорт")

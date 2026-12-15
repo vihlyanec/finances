@@ -12,6 +12,100 @@ private func day(_ offset: Int) -> Date {
     testCalendar.date(byAdding: .day, value: offset, to: Date(timeIntervalSince1970: 1_767_268_800))!
 }
 
+@Test func deletingAnExpenseRestoresItsSourceAndRejectsStaleEdits() throws {
+    let current = Account(name: "Основной", openingBalance: 100_000)
+    let other = Account(name: "Другой", openingBalance: 40_000)
+    var ledger = Ledger()
+    ledger.accounts = [current, other]
+    let original = Entry(kind: .expense, title: "Покупка", amount: 25_001, date: day(1), accountID: current.id)
+    try ledger.add(original, calendar: testCalendar)
+
+    var edited = original
+    edited.amount = 35_002
+    try ledger.add(edited, calendar: testCalendar)
+    #expect(throws: LedgerError.changedEntry) {
+        try ledger.deleteEntry(original.id, expecting: original, calendar: testCalendar)
+    }
+    #expect(ledger.entries == [edited])
+    #expect(ledger.balances(through: day(1), calendar: testCalendar)[current.id] == 64_998)
+
+    try ledger.deleteEntry(edited.id, expecting: edited, calendar: testCalendar)
+    #expect(ledger.entries.isEmpty)
+    #expect(ledger.balances(through: day(1), calendar: testCalendar) == [current.id: 100_000, other.id: 40_000])
+    var restored = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(ledger))
+    #expect(throws: LedgerError.deletedEntry) { try restored.add(edited, calendar: testCalendar) }
+    #expect(throws: LedgerError.changedEntry) { try restored.deleteEntry(edited.id, calendar: testCalendar) }
+    #expect(restored == ledger)
+}
+
+@Test func deletingATransferAndDistributedIncomeReversesEachPosting() throws {
+    let main = Account(name: "Основной", openingBalance: 100_000)
+    let reserve = Account(name: "Резерв", openingBalance: 20_000, isSpendable: false)
+    let goal = Goal(name: "Ремонт", target: 150_000, accountID: reserve.id)
+    var ledger = Ledger()
+    ledger.accounts = [main, reserve]
+    ledger.goals = [goal]
+    let transfer = Entry(kind: .transfer, title: "Перевод", amount: 20_000, date: day(1),
+                         accountID: main.id, destinationID: reserve.id)
+    let income = Entry(kind: .income, title: "Зарплата", amount: 10_001, date: day(1),
+                       accountID: main.id, allocations: [Allocation(accountID: reserve.id, percent: 40)])
+    try ledger.add(transfer, calendar: testCalendar)
+    let receipt = try ledger.addIncome(income, to: goal.id, contribution: 2_000, now: day(1),
+                                       days: 1, calendar: testCalendar)
+    #expect(ledger.balances(through: day(1), calendar: testCalendar) == [main.id: 84_001, reserve.id: 46_000])
+
+    try ledger.deleteEntry(transfer.id, calendar: testCalendar)
+    #expect(ledger.balances(through: day(1), calendar: testCalendar) == [main.id: 104_001, reserve.id: 26_000])
+    try ledger.deleteEntry(receipt.id, calendar: testCalendar)
+    #expect(ledger.balances(through: day(1), calendar: testCalendar) == [main.id: 100_000, reserve.id: 20_000])
+    #expect(ledger.goals == [goal])
+    #expect(ledger.goalProgress(goal, through: day(1), calendar: testCalendar) == 20_000)
+}
+
+@Test func deletingPaymentsUpdatesPlanAndDebtWithoutDeletingTheirRecords() throws {
+    let account = Account(name: "Основной", openingBalance: 100_000)
+    let debt = Debt(name: "Займ", direction: .iOwe, amount: 30_000, date: day(0), accountID: account.id)
+    let plan = Plan(kind: .expense, title: "Подписка", amount: 15_000, date: day(2),
+                    accountID: account.id, recurrence: .monthly)
+    let occurrence = PlanOccurrence(plan: plan, date: day(2), calendar: testCalendar)
+    var ledger = Ledger()
+    ledger.accounts = [account]
+    ledger.debts = [debt]
+    try ledger.add(plan, calendar: testCalendar)
+    let fact = Entry(kind: .expense, title: plan.title, amount: plan.amount, date: day(2), accountID: account.id,
+                     planID: plan.id, planOccurrenceDate: occurrence.date)
+    let repayment = Entry(kind: .debtOut, title: "Погашение", amount: 10_000, date: day(2),
+                          accountID: account.id, debtID: debt.id)
+    try ledger.add(fact, calendar: testCalendar)
+    try ledger.add(repayment, calendar: testCalendar)
+    #expect(ledger.pendingPlanOccurrences([occurrence], calendar: testCalendar).isEmpty)
+    #expect(ledger.remaining(for: debt, through: day(2)) == 20_000)
+
+    try ledger.deleteEntry(fact.id, calendar: testCalendar)
+    try ledger.deleteEntry(repayment.id, calendar: testCalendar)
+    #expect(ledger.plans == [plan])
+    #expect(ledger.pendingPlanOccurrences([occurrence], calendar: testCalendar).map(\.id) == [occurrence.id])
+    #expect(ledger.debts == [debt])
+    #expect(ledger.remaining(for: debt, through: day(2)) == debt.amount)
+    #expect(ledger.balances(through: day(2), calendar: testCalendar)[account.id] == 100_000)
+}
+
+@Test func deletingLegacyInterestDoesNotAccrueItAgain() throws {
+    let account = Account(name: "Проценты", openingBalance: 365_000, annualRate: 10,
+                          accruesDaily: true, interestStart: day(0))
+    var ledger = Ledger()
+    ledger.accounts = [account]
+    let oldCredit = Entry(kind: .interest, title: "Процент на остаток", amount: 100,
+                          date: day(1), accountID: account.id)
+    try ledger.add(oldCredit, calendar: testCalendar)
+    try ledger.deleteEntry(oldCredit.id, calendar: testCalendar)
+    ledger.accrueInterest(through: day(1), calendar: testCalendar)
+    #expect(ledger.entries.isEmpty)
+    ledger.accrueInterest(through: day(2), calendar: testCalendar)
+    #expect(ledger.entries.map(\.date) == [testCalendar.startOfDay(for: day(2))])
+    #expect(ledger.balances(through: day(2), calendar: testCalendar)[account.id] == 365_100)
+}
+
 @Test func incomeAllocationPreservesEveryKopeck() throws {
     var ledger = Ledger()
     let main = Account(name: "Основной")

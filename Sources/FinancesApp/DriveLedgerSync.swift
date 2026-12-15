@@ -58,16 +58,21 @@ actor DriveLedgerSync {
             return DriveLedgerBaseline(book: first.id, revision: first.id).withLedger(local)
         }
 
+        let verifiedBaseline: Ledger?
         if let baseline {
             let known = try DriveLedgerBaseline(baseline)
             guard known.book == root else { throw DriveLedgerSyncError.changedFolder }
             guard let revision = history.revisions[known.revision] else { throw DriveLedgerSyncError.waitingForFiles }
-            guard try revision.read() == baseline.ledger else { throw DriveLedgerSyncError.unreadableBook }
+            let revisionBook = try revision.read()
+            guard baseline.matchesRevision(revisionBook) else { throw DriveLedgerSyncError.unreadableBook }
+            verifiedBaseline = revisionBook
+        } else {
+            verifiedBaseline = nil
         }
 
         let (head, remote, merges) = try history.mergeHeads()
         guard let accepted = try Ledger.preparingSync(local: local, hasLocalData: hasLocalData, remote: remote,
-                                                      baseline: baseline?.ledger) else { return nil }
+                                                      baseline: verifiedBaseline) else { return nil }
         // Drive can deliver changes out of order or expose two writers to different directory contents.
         // Parents and older revisions stay available, so neither branch depends on replacing a shared file.
         for (revision, ledger) in merges { try revision.write(ledger) }

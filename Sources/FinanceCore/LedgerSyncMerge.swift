@@ -9,6 +9,15 @@ public struct LedgerSyncBaseline: Codable, Equatable, Sendable {
         self.accountID = accountID
         self.ledger = ledger
     }
+
+    /// Older clients could save a baseline without entry-deletion metadata from its revision.
+    public func matchesRevision(_ revision: Ledger) -> Bool {
+        if ledger == revision { return true }
+        guard ledger.deletedEntryIDs == nil else { return false }
+        var legacyRevision = revision
+        legacyRevision.deletedEntryIDs = nil
+        return ledger == legacyRevision
+    }
 }
 
 public enum LedgerSyncConflict: LocalizedError, Equatable, Sendable {
@@ -41,9 +50,16 @@ public extension Ledger {
             return try reconcilingSync(local: hasLocalData ? local : baseline, remote: remote, baseline: baseline)
         }
 
-        guard let remote else { return hasLocalData ? local : nil }
-        guard !hasLocalData || local == remote else { throw LedgerSyncConflict.independentBooks }
-        return remote
+        let localDeletions = Set(local.deletedEntryIDs ?? [])
+        guard let remote else { return hasLocalData ? local.normalizingForSync(entryDeletions: localDeletions) : nil }
+        let remoteDeletions = Set(remote.deletedEntryIDs ?? [])
+        guard hasLocalData else { return remote.normalizingForSync(entryDeletions: remoteDeletions) }
+        let deletions = localDeletions.union(remoteDeletions)
+        let normalizedRemote = remote.normalizingForSync(entryDeletions: deletions)
+        guard local.normalizingForSync(entryDeletions: deletions) == normalizedRemote else {
+            throw LedgerSyncConflict.independentBooks
+        }
+        return normalizedRemote
     }
 
     static func reconcilingSync(local: Ledger, remote: Ledger, baseline: Ledger) throws -> Ledger {
@@ -57,10 +73,17 @@ public extension Ledger {
         let knownPlanDeletions = baseline.plans.reduce(into: [UUID: [Date]]()) { deletions, plan in
             deletions[plan.id] = plan.deletedDates
         }
+        // A deletion made on any device wins over stale copies and concurrent edits of that entry.
+        let entryDeletions = Set(baseline.deletedEntryIDs ?? [])
+            .union(local.deletedEntryIDs ?? [])
+            .union(remote.deletedEntryIDs ?? [])
+        let baseline = baseline.normalizingForSync(entryDeletions: entryDeletions)
         let local = local.retainingAccountSettings(balance: knownBalanceSettings, archive: knownArchiveStatuses)
             .retainingPlanDeletions(knownPlanDeletions)
+            .normalizingForSync(entryDeletions: entryDeletions)
         let remote = remote.retainingAccountSettings(balance: knownBalanceSettings, archive: knownArchiveStatuses)
             .retainingPlanDeletions(knownPlanDeletions)
+            .normalizingForSync(entryDeletions: entryDeletions)
 
         // A single-sided edit cannot introduce a cross-device inconsistency.
         if local == remote || remote == baseline { return local }
@@ -91,6 +114,7 @@ public extension Ledger {
             baseline.accountSidebarSettings, local.accountSidebarSettings, remote.accountSidebarSettings
         )
         try merged.validateCombinedChanges()
+        try merged.validateMergedDebtPostings(local: local, remote: remote)
         return merged
     }
 }
@@ -102,6 +126,25 @@ extension Ledger {
         gregorian.timeZone = calendar.timeZone
         let day = gregorian.dateComponents([.era, .year, .month, .day], from: date)
         let value = "finances.interest:\(accountID.uuidString):\(day.era ?? 1):\(day.year ?? 0):\(day.month ?? 0):\(day.day ?? 0)"
+        return deterministicEntryID(value)
+    }
+
+    /// Old versions could assign different IDs to the same interest entry.
+    static func interestDeletionID(accountID: UUID, date: Date) -> UUID {
+        let timestamp = date.timeIntervalSinceReferenceDate
+        let bits = timestamp == 0 ? 0 : timestamp.bitPattern
+        return deterministicEntryID("finances.interest-deletion:\(accountID.uuidString):\(bits)")
+    }
+
+    static func debtPrincipalEntryID(debtID: UUID, generation: Int) -> UUID {
+        deterministicEntryID("finances.debt-principal:\(debtID.uuidString):\(generation)")
+    }
+
+    static func goalSavingsAccountID(goalID: UUID) -> UUID {
+        deterministicEntryID("finances.goal-savings:\(goalID.uuidString)")
+    }
+
+    private static func deterministicEntryID(_ value: String) -> UUID {
         var bytes = Array(SHA256.hash(data: Data(value.utf8)).prefix(16))
         // RFC 9562 custom UUID version and variant.
         bytes[6] = (bytes[6] & 0x0F) | 0x80
@@ -260,6 +303,24 @@ private func mergeSidebarSettings(
 }
 
 private extension Ledger {
+    func normalizingForSync(entryDeletions: Set<UUID>) -> Ledger {
+        var ledger = retainingEntryDeletions(entryDeletions)
+        // Align old and new representations before comparing changes to goals and accounts.
+        ledger.materializeGoalAccounts()
+        return ledger
+    }
+
+    func retainingEntryDeletions(_ deletions: Set<UUID>) -> Ledger {
+        guard !deletions.isEmpty else { return self }
+        var ledger = self
+        ledger.deletedEntryIDs = deletions.sorted { $0.uuidString < $1.uuidString }
+        ledger.entries.removeAll { entry in
+            deletions.contains(entry.id)
+                || entry.kind == .interest && deletions.contains(Self.interestDeletionID(accountID: entry.accountID, date: entry.date))
+        }
+        return ledger
+    }
+
     func retainingPlanDeletions(_ knownDeletions: [UUID: [Date]]) -> Ledger {
         guard !knownDeletions.isEmpty else { return self }
         var ledger = self
@@ -347,6 +408,33 @@ private extension Ledger {
             guard contains(debt.accountID, in: accountIDs), repayments[debt.id, default: 0] <= Int128(debt.amount) else {
                 throw LedgerSyncConflict.inconsistentBook(section: "Долги")
             }
+        }
+    }
+
+    func validateMergedDebtPostings(local: Ledger, remote: Ledger) throws {
+        let calendar = Calendar.current
+        let debtsByID = Dictionary(uniqueKeysWithValues: debts.map { ($0.id, $0) })
+        let sources = [local, remote].map { book in
+            (book: book, debtsByID: Dictionary(uniqueKeysWithValues: book.debts.map { ($0.id, $0) }))
+        }
+        for entry in entries {
+            guard let debtID = entry.debtID, let debt = debtsByID[debtID] else { continue }
+            let principalDiffers = entry.kind == debt.direction.principalKind
+                && (entry.amount != debt.amount || entry.date != debt.date)
+            let repaymentBeforeLoan = entry.kind == debt.direction.repaymentKind
+                && calendar.startOfDay(for: entry.date) < calendar.startOfDay(for: debt.date)
+            if !principalDiffers, !repaymentBeforeLoan,
+               sources.allSatisfy({ $0.debtsByID[debtID]?.direction == debt.direction }) { continue }
+
+            // A merge must preserve the role and timing of linked postings. Previously recorded
+            // mismatches can remain in older books.
+            let existedBeforeMerge = sources.contains { source in
+                guard let original = source.debtsByID[debtID], original.direction == debt.direction else { return false }
+                if principalDiffers, original.amount != debt.amount || original.date != debt.date { return false }
+                if repaymentBeforeLoan, !calendar.isDate(original.date, inSameDayAs: debt.date) { return false }
+                return source.book.entries.contains(entry)
+            }
+            guard existedBeforeMerge else { throw LedgerSyncConflict.overlappingChange(section: "Долги") }
         }
     }
 }
