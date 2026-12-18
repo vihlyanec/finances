@@ -18,7 +18,7 @@ final class FinanceAdvisor: ObservableObject {
     @Published private(set) var isReadingAttachment = false
     @Published private(set) var statementReview: AdvisorStatementReview?
 
-    private(set) lazy var connection = ChatGPTConnection()
+    private(set) lazy var connection = ChatGPTConnection.shared
     private let responses = ChatGPTResponses()
     private var signInTask: Task<Void, Never>?
     private var catalogTask: Task<Void, Never>?
@@ -313,15 +313,7 @@ final class FinanceAdvisor: ObservableObject {
     }
 
     private func withAccessToken<Value>(_ operation: (String) async throws -> Value) async throws -> Value {
-        let token = try await connection.accessToken()
-        do {
-            return try await operation(token)
-        } catch let error as ChatGPTResponsesError where error.requiresFreshAccessToken && partialAnswer.isEmpty {
-            try Task.checkCancellation()
-            connection.invalidateAccessToken()
-            let freshToken = try await connection.accessToken()
-            return try await operation(freshToken)
-        }
+        try await connection.withAccessToken(retryIf: { partialAnswer.isEmpty }, operation)
     }
 
     private func requestAnswer(

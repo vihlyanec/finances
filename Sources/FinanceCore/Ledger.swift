@@ -474,7 +474,7 @@ public struct Ledger: Codable, Sendable, Equatable {
 
     private static let maxAmount: Money = 1_000_000_000_000_000
 
-    private static func validAmount(_ amount: Money) -> Bool {
+    static func validAmount(_ amount: Money) -> Bool {
         amount > 0 && amount <= maxAmount
     }
 }

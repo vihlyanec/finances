@@ -203,3 +203,90 @@ private func parseQuickEntry(
     #expect(category.amount == 85_000)
     #expect(category.text == "850 !12 декабря")
 }
+
+@Test(arguments: ["Dixie 500 продукты", "Dixie =500 продукты", "Dixie =500, продукты", "Dixie 500 ₽ ПрОдУкТы"])
+func naturalEntrySeparatesKnownCategoryFromTheMerchant(input: String) {
+    let groceries = Category(name: "Продукты", kind: .expense, icon: "cart", color: "green")
+    let parsed = QuickEntryParser.parseNatural(input, categories: [groceries], accounts: [])
+    #expect(parsed.title == "Dixie")
+    #expect(parsed.amount == 50_000)
+    #expect(parsed.categoryID == groceries.id)
+    #expect(parsed.kind == nil)
+    #expect(!parsed.hasAmbiguousAmount)
+}
+
+@Test func naturalEntryKeepsMerchantAloneAndOnlyMatchesAnAccountAfterACue() {
+    let card = Account(name: "Карта 1234")
+    let parsed = QuickEntryParser.parseNatural("Яндекс 500", categories: [], accounts: [card])
+    #expect(parsed.title == "Яндекс")
+    #expect(parsed.amount == 50_000)
+    #expect(parsed.categoryID == nil)
+    #expect(parsed.accountID == nil)
+
+    let account = QuickEntryParser.parseNatural("Яндекс 500 со счета Карта 1234", categories: [], accounts: [card])
+    #expect(account.title == "Яндекс")
+    #expect(account.amount == 50_000)
+    #expect(account.accountID == card.id)
+
+    let noAmount = QuickEntryParser.parseNatural("Яндекс со счёта Карта 1234", categories: [], accounts: [card])
+    #expect(noAmount.amount == nil)
+    #expect(noAmount.accountID == card.id)
+}
+
+@Test func naturalEntryAvoidsChoosingBetweenIndependentAmounts() {
+    let coffee = Category(name: "Кофе", kind: .expense, icon: "cup.and.saucer", color: "brown")
+    let many = QuickEntryParser.parseNatural("500 продукты, 200 кофе", categories: [coffee], accounts: [])
+    #expect(many.amount == nil)
+    #expect(many.categoryID == nil)
+    #expect(many.hasAmbiguousAmount)
+
+    let dated = QuickEntryParser.parseNatural(
+        "1 500 кофе 7/12/2026", categories: [coffee], accounts: [], now: quickDate(2026, 12, 7), calendar: quickEntryCalendar
+    )
+    #expect(dated.amount == 150_000)
+    #expect(dated.categoryID == coffee.id)
+    #expect(dated.date == quickDate(2026, 12, 7))
+    #expect(!dated.hasAmbiguousAmount)
+}
+
+@Test func previewAmountRequiresOnePositiveRubleValue() {
+    #expect(QuickEntryParser.parseAmount(" 1 500,25 ₽ ") == 150_025)
+    #expect(QuickEntryParser.parseAmount("0") == nil)
+    #expect(QuickEntryParser.parseAmount("-5") == nil)
+    #expect(QuickEntryParser.parseAmount("500 продукты") == nil)
+    #expect(QuickEntryParser.parseAmount("10,001") == nil)
+}
+
+@Test func naturalEntryRecognizesAnAmountWithAThousandOrMillionSuffix() {
+    let groceries = Category(name: "Продукты", kind: .expense, icon: "cart", color: "green")
+    for input in ["Яндекс 2 тысячи", "Яндекс =2 тыс.", "Яндекс 2 тысячи рублей"] {
+        let parsed = QuickEntryParser.parseNatural(input, categories: [], accounts: [])
+        #expect(parsed.title == "Яндекс")
+        #expect(parsed.amount == 200_000)
+    }
+
+    let dated = QuickEntryParser.parseNatural(
+        "Dixie 2.5 тыс. продукты вчера", categories: [groceries], accounts: [],
+        now: quickToday, calendar: quickEntryCalendar
+    )
+    #expect(dated.title == "Dixie")
+    #expect(dated.amount == 250_000)
+    #expect(dated.date == quickDate(2026, 12, 6))
+    #expect(dated.categoryID == groceries.id)
+    #expect(QuickEntryParser.parseAmount("1,25 млн ₽") == 125_000_000)
+    #expect(QuickEntryParser.parseAmount("2 миллиона") == 200_000_000)
+}
+
+@Test func naturalEntryDoesNotUseTheUnscaledValueWhenTheFullAmountIsTooLarge() {
+    #expect(QuickEntryParser.parseAmount("10 000 000 млн") == 1_000_000_000_000_000)
+    #expect(QuickEntryParser.parseAmount("10 000 001 млн") == nil)
+
+    let tooLarge = QuickEntryParser.parseNatural("Яндекс 10 000 001 млн", categories: [], accounts: [])
+    #expect(tooLarge.amount == nil)
+
+    let ambiguous = QuickEntryParser.parseNatural(
+        "Яндекс 10 000 001 млн, 200 кофе", categories: [], accounts: []
+    )
+    #expect(ambiguous.amount == nil)
+    #expect(ambiguous.hasAmbiguousAmount)
+}

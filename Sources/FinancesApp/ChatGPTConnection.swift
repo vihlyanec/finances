@@ -4,6 +4,8 @@ import Security
 
 @MainActor
 final class ChatGPTConnection: ObservableObject {
+    static let shared = ChatGPTConnection()
+
     @Published private(set) var isConnected = false
     @Published private(set) var isConnecting = false
     @Published private(set) var isDisconnecting = false
@@ -111,8 +113,18 @@ final class ChatGPTConnection: ObservableObject {
         return accessToken
     }
 
-    func invalidateAccessToken() {
-        requiresRefresh = true
+    func withAccessToken<Value>(
+        retryIf shouldRetry: () -> Bool = { true }, _ operation: (String) async throws -> Value
+    ) async throws -> Value {
+        let token = try await accessToken()
+        do {
+            return try await operation(token)
+        } catch let error as ChatGPTResponsesError where error.requiresFreshAccessToken && shouldRetry() {
+            try Task.checkCancellation()
+            if registration?.credentials?.accessToken == token { requiresRefresh = true }
+            let freshToken = try await accessToken()
+            return try await operation(freshToken)
+        }
     }
 
     private func renew(_ saved: Registration, credentials: Credentials) async throws -> String {

@@ -30,6 +30,16 @@ public struct QuickEntryParseResult: Equatable, Sendable {
     }
 }
 
+public struct QuickEntryNaturalResult: Equatable, Sendable {
+    public let title: String
+    public let amount: Money?
+    public let kind: EntryKind?
+    public let date: Date?
+    public let categoryID: UUID?
+    public let accountID: UUID?
+    public let hasAmbiguousAmount: Bool
+}
+
 fileprivate struct QuickEntrySegment: Equatable, Sendable {
     let command: QuickEntryCommand?
     let value: String
@@ -39,6 +49,114 @@ fileprivate struct QuickEntrySegment: Equatable, Sendable {
 }
 
 public enum QuickEntryParser {
+    /// Interprets a free-form operation without rewriting the field's editable text.
+    /// A trailing category must exactly match an existing category and follow the amount.
+    /// An unmarked account name must follow an explicit account phrase, such as «со счёта».
+    /// A phrase containing several possible amounts without `=` has no inferred amount.
+    public static func parseNatural(
+        _ text: String,
+        categories: [Category],
+        accounts: [Account],
+        defaultKind: EntryKind = .expense,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> QuickEntryNaturalResult {
+        let parsed = parse(text, now: now, calendar: calendar, completeTrailingToken: true)
+        let kind = parsed.kind ?? defaultKind
+        let categories = categories.filter { $0.kind.entryKind == kind }.map { (id: $0.id, name: $0.name) }
+        let accounts = accounts.filter { !$0.isArchived }.map { (id: $0.id, name: $0.name) }
+        let explicitCategory = parsed.categoryQuery.flatMap { exactID($0, in: categories) }
+        let explicitAccount = parsed.accountQuery.flatMap { exactID($0, in: accounts) }
+
+        if parsed.accountQuery != nil || parsed.categoryQuery != nil || parsed.segments.count > 2 {
+            return QuickEntryNaturalResult(
+                title: parsed.title, amount: parsed.amount, kind: parsed.kind, date: parsed.date,
+                categoryID: explicitCategory, accountID: explicitAccount, hasAmbiguousAmount: false
+            )
+        }
+
+        let account = matchingAccountSuffix(in: parsed.text, accounts: accounts, income: kind == .income)
+        let body = account?.prefix ?? parsed.text
+        let category = matchingCategorySuffix(in: body, categories: categories, now: now, calendar: calendar)
+        if let category {
+            return QuickEntryNaturalResult(
+                title: category.title, amount: category.amount, kind: parsed.kind, date: parsed.date,
+                categoryID: category.id, accountID: account?.id, hasAmbiguousAmount: false
+            )
+        }
+        let amount = naturalAmount(in: body, now: now, calendar: calendar)
+        if amount?.ambiguous == true {
+            return QuickEntryNaturalResult(
+                title: body.trimmingCharacters(in: .whitespacesAndNewlines), amount: nil, kind: parsed.kind, date: parsed.date,
+                categoryID: nil, accountID: account?.id, hasAmbiguousAmount: true
+            )
+        }
+        let title = amount?.title ?? account?.prefix ?? parsed.title
+        return QuickEntryNaturalResult(
+            title: title, amount: account == nil ? amount?.amount ?? parsed.amount : amount?.amount,
+            kind: parsed.kind, date: parsed.date,
+            categoryID: exactID(title, in: categories), accountID: account?.id, hasAmbiguousAmount: false
+        )
+    }
+
+    private static func exactID(_ name: String, in choices: [(id: UUID, name: String)]) -> UUID? {
+        let matches = choices.filter { $0.name.compare(name, options: .caseInsensitive) == .orderedSame }
+        return matches.count == 1 ? matches[0].id : nil
+    }
+
+    private static func matchingAccountSuffix(
+        in text: String, accounts: [(id: UUID, name: String)], income: Bool
+    ) -> (id: UUID, prefix: String)? {
+        let cue = income ? incomingAccountCue : outgoingAccountCue
+        let matches = accounts.compactMap { account -> (UUID, String)? in
+            guard let prefix = prefix(before: account.name, in: text),
+                  let cueRange = prefix.range(of: cue, options: .regularExpression) else { return nil }
+            return (account.id, trimNaturalSeparator(prefix[..<cueRange.lowerBound]))
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private static func matchingCategorySuffix(
+        in text: String, categories: [(id: UUID, name: String)], now: Date, calendar: Calendar
+    ) -> (id: UUID, title: String, amount: Money)? {
+        let matches = categories.compactMap { category -> (UUID, String, Money)? in
+            guard let prefix = prefix(before: category.name, in: text),
+                  let value = naturalAmount(in: trimNaturalSeparator(prefix), now: now, calendar: calendar),
+                  value.endsInput, !value.ambiguous else { return nil }
+            return (category.id, value.title, value.amount)
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private static func prefix(before name: String, in text: String) -> String? {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              let suffix = body.range(of: name, options: [.anchored, .backwards, .caseInsensitive]) else { return nil }
+        let prefix = body[..<suffix.lowerBound]
+        guard prefix.last?.isWhitespace == true else { return nil }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func trimNaturalSeparator(_ text: some StringProtocol) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ",:;")))
+    }
+
+    private static func naturalAmount(
+        in text: String, now: Date, calendar: Calendar
+    ) -> (amount: Money, title: String, endsInput: Bool, ambiguous: Bool)? {
+        let input = segments(in: text)
+        let body = input[0]
+        if input.count == 2, input[1].command == .amount, let amount = parseAmount(input[1].query) {
+            return (amount, body.query, true, false)
+        }
+        guard input.count == 1 else { return nil }
+        let tokens = analyze(body, now: now, calendar: calendar, completeTrailingToken: true, allowsImplicitAmount: true)
+        guard let amount = tokens.implicitAmount else { return nil }
+        let title = removing([amount.range], from: body.value).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rest = (body.value as NSString).substring(from: NSMaxRange(amount.range))
+        return (amount.amount, title, rest.allSatisfy(\.isWhitespace), tokens.implicitAmountCount > 1)
+    }
+
     /// Recognized dates and kinds are removed from the editable text. Amounts remain editable
     /// until finalization. Inline commands also expose their own queries independently.
     public static func parse(
@@ -82,7 +200,7 @@ public enum QuickEntryParser {
             from: input[0].value
         )
         let amountQuery = segments.last { $0.command == .amount }?.query
-        let enteredAmount = amountQuery == nil ? implicitAmount?.amount : amountQuery.flatMap(explicitAmount)
+        let enteredAmount = amountQuery == nil ? implicitAmount?.amount : amountQuery.flatMap(parseAmount)
         let visibleText = segments.map(\.text).joined()
 
         return QuickEntryParseResult(
@@ -133,6 +251,7 @@ public enum QuickEntryParser {
         let types: [(kind: EntryKind, range: NSRange)]
         let dates: [DateCandidate]
         let implicitAmount: (amount: Money, range: NSRange)?
+        let implicitAmountCount: Int
         let explicitAmountPrefix: NSRange?
     }
 
@@ -168,25 +287,31 @@ public enum QuickEntryParser {
         let completed = candidates.filter {
             $0.date != nil && (completeTrailingToken || NSMaxRange($0.range) < source.length)
         }
-        let amounts = allowsImplicitAmount ? amountPattern.matches(in: text, range: range).compactMap {
-            match -> (amount: Money, range: NSRange, currency: Bool)? in
-            guard !candidates.contains(where: { NSIntersectionRange(match.range, $0.range).length > 0 }),
-                  let value = amount(from: source.substring(with: match.range(at: 1))) else { return nil }
-            return (value, match.range, match.range(at: 2).location != NSNotFound)
+        let amountMatches = allowsImplicitAmount ? amountPattern.matches(in: text, range: range).filter { match in
+            !candidates.contains { NSIntersectionRange(match.range, $0.range).length > 0 }
         } : []
+        let amounts = amountMatches.compactMap {
+            match -> (amount: Money, range: NSRange, currency: Bool)? in
+            guard let value = amount(in: source, match: match) else { return nil }
+            let hasUnit = match.range(at: 2).location != NSNotFound || match.range(at: 3).location != NSNotFound
+            return (value, match.range, hasUnit)
+        }
         let implicit = amounts.last(where: \.currency) ?? amounts.last
         return SegmentTokens(
             types: types, dates: completed, implicitAmount: implicit.map { ($0.amount, $0.range) },
+            implicitAmountCount: amountMatches.count,
             explicitAmountPrefix: amountPrefix
         )
     }
 
-    private static func explicitAmount(_ text: String) -> Money? {
+    /// Reads a positive ruble amount with up to two decimal digits and optional unit and currency suffixes.
+    public static func parseAmount(_ input: String) -> Money? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = text as NSString
         let range = NSRange(location: 0, length: source.length)
         guard let match = amountPattern.firstMatch(in: text, range: range),
               match.range == range else { return nil }
-        return amount(from: source.substring(with: match.range(at: 1)))
+        return amount(in: source, match: match)
     }
 
     private struct DateCandidate {
@@ -264,7 +389,8 @@ public enum QuickEntryParser {
         return nil
     }
 
-    private static func amount(from text: String) -> Money? {
+    private static func amount(in source: NSString, match: NSTextCheckingResult) -> Money? {
+        let text = source.substring(with: match.range(at: 1))
         let normalized = text.filter { !$0.isWhitespace }.replacingOccurrences(of: ",", with: ".")
         let parts = normalized.split(separator: ".", omittingEmptySubsequences: false)
         guard let integer = parts.first, let rubles = Money(integer) else { return nil }
@@ -274,7 +400,12 @@ public enum QuickEntryParser {
         let fraction = parts.count == 2 ? parts[1] : ""
         let kopecks = (Money(fraction) ?? 0) * (fraction.count == 1 ? 10 : 1)
         let (amount, sumOverflow) = base.addingReportingOverflow(kopecks)
-        return !sumOverflow && amount > 0 ? amount : nil
+        guard !sumOverflow else { return nil }
+
+        let unit = match.range(at: 2)
+        let multiplier = unit.location == NSNotFound ? 1 : multipliers[source.substring(with: unit).lowercased()] ?? 1
+        let (scaled, scaleOverflow) = amount.multipliedReportingOverflow(by: multiplier)
+        return !scaleOverflow && Ledger.validAmount(scaled) ? scaled : nil
     }
 
     private static func removing(
@@ -337,6 +468,14 @@ public enum QuickEntryParser {
     private static let wordStart = #"(?<![\p{L}\p{M}\p{N}_])"#
     private static let wordEnd = #"(?![\p{L}\p{M}\p{N}_])"#
     private static let currency = #"(?:₽|руб(?:\.|ль|ля|лей)?|р\.?)"#
+    private static let multipliers: [String: Money] = [
+        "тыс": 1_000, "тыс.": 1_000, "тысяча": 1_000, "тысячи": 1_000, "тысяч": 1_000,
+        "млн": 1_000_000, "млн.": 1_000_000, "миллион": 1_000_000, "миллиона": 1_000_000, "миллионов": 1_000_000
+    ]
+    private static let multiplierPattern = alternatives(multipliers.keys)
+    private static let moneyUnit = "(?:" + multiplierPattern + "|" + currency + ")" + wordEnd
+    private static let incomingAccountCue = #"(?i)(?:^|\s)на\s+(?:сч[её]т|карту)$"#
+    private static let outgoingAccountCue = #"(?i)(?:^|\s)с(?:о)?\s+(?:сч[её]та|карты)$"#
     private static let kinds: [String: EntryKind] = [
         "доход": .income, "расход": .expense, "перевод": .transfer, "долг": .debtIn
     ]
@@ -346,16 +485,17 @@ public enum QuickEntryParser {
     private static let relativeDatePattern = regex(wordStart + alternatives(relativeOffsets.keys) + wordEnd)
     private static let numericDatePattern = regex(
         #"(?<![\p{L}\p{N}_.,/−-])([0-9]{1,2})([./-])([0-9]{1,2})(?:\2([0-9]{4}|[0-9]{2}))?(?![\p{L}\p{N}_./-])"#
-            + #"(?!\h*"# + currency + wordEnd + ")"
+            + #"(?!\h*"# + moneyUnit + ")"
     )
     private static let namedDatePattern = regex(
         wordStart + #"([0-9]{1,2}(?:-го|-е|-й)?|(?:(?:двадцать|тридцать)\h+)?"# + alternatives(ordinals.keys)
             + #")\h+("# + alternatives(months.keys) + #")\.?(?:\h+((?:19|20)[0-9]{2})(?:\h*г(?:ода|од|\.)?)?(?!\h*"#
-            + currency + wordEnd + "))?" + wordEnd
+            + moneyUnit + "))?" + wordEnd
     )
     private static let amountPattern = regex(
         #"(?<![\p{L}\p{N}_.,/−+\-])((?:[0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?)(?:\h*("#
-            + currency + #"))?(?![\p{L}\p{N}_.,/−\-])"#
+            + multiplierPattern + ")" + wordEnd + #")?(?:\h*("# + currency + #"))?(?![\p{L}\p{N}_/−\-]|[.,][0-9])(?!\h*"#
+            + multiplierPattern + wordEnd + ")"
     )
 
     private static func regex(_ pattern: String) -> NSRegularExpression {
