@@ -37,6 +37,8 @@ public struct QuickEntryNaturalResult: Equatable, Sendable {
     public let date: Date?
     public let categoryID: UUID?
     public let accountID: UUID?
+    public let destinationAccountID: UUID?
+    public let requiresSourceAccount: Bool
     public let hasAmbiguousAmount: Bool
 }
 
@@ -51,7 +53,7 @@ fileprivate struct QuickEntrySegment: Equatable, Sendable {
 public enum QuickEntryParser {
     /// Interprets a free-form operation without rewriting the field's editable text.
     /// A trailing category must exactly match an existing category and follow the amount.
-    /// An unmarked account name must follow an explicit account phrase, such as «со счёта».
+    /// An unmarked account name must follow an explicit account phrase, such as «со счёта» or «с … на …» in a transfer.
     /// A phrase containing several possible amounts without `=` has no inferred amount.
     public static func parseNatural(
         _ text: String,
@@ -67,11 +69,25 @@ public enum QuickEntryParser {
         let accounts = accounts.filter { !$0.isArchived }.map { (id: $0.id, name: $0.name) }
         let explicitCategory = parsed.categoryQuery.flatMap { exactID($0, in: categories) }
         let explicitAccount = parsed.accountQuery.flatMap { exactID($0, in: accounts) }
+        let requiresSource = parsed.accountQuery != nil || kind == .transfer
+            || parsed.text.range(of: kind == .income ? incomingAccountPhrase : outgoingAccountPhrase,
+                                 options: .regularExpression) != nil
 
         if parsed.accountQuery != nil || parsed.categoryQuery != nil || parsed.segments.count > 2 {
             return QuickEntryNaturalResult(
                 title: parsed.title, amount: parsed.amount, kind: parsed.kind, date: parsed.date,
-                categoryID: explicitCategory, accountID: explicitAccount, hasAmbiguousAmount: false
+                categoryID: explicitCategory, accountID: explicitAccount, destinationAccountID: nil,
+                requiresSourceAccount: requiresSource, hasAmbiguousAmount: false
+            )
+        }
+
+        if kind == .transfer,
+           let transfer = naturalTransfer(in: parsed.segments[0].query, accounts: accounts, now: now, calendar: calendar) {
+            return QuickEntryNaturalResult(
+                title: "", amount: parsed.amountQuery == nil ? transfer.amount : parsed.amount,
+                kind: parsed.kind, date: parsed.date, categoryID: nil, accountID: transfer.sourceID,
+                destinationAccountID: transfer.destinationID, requiresSourceAccount: true,
+                hasAmbiguousAmount: parsed.amountQuery == nil && transfer.ambiguousAmount
             )
         }
 
@@ -81,22 +97,102 @@ public enum QuickEntryParser {
         if let category {
             return QuickEntryNaturalResult(
                 title: category.title, amount: category.amount, kind: parsed.kind, date: parsed.date,
-                categoryID: category.id, accountID: account?.id, hasAmbiguousAmount: false
+                categoryID: category.id, accountID: account?.id, destinationAccountID: nil,
+                requiresSourceAccount: requiresSource, hasAmbiguousAmount: false
             )
         }
         let amount = naturalAmount(in: body, now: now, calendar: calendar)
         if amount?.ambiguous == true {
             return QuickEntryNaturalResult(
                 title: body.trimmingCharacters(in: .whitespacesAndNewlines), amount: nil, kind: parsed.kind, date: parsed.date,
-                categoryID: nil, accountID: account?.id, hasAmbiguousAmount: true
+                categoryID: nil, accountID: account?.id, destinationAccountID: nil,
+                requiresSourceAccount: requiresSource, hasAmbiguousAmount: true
             )
         }
         let title = amount?.title ?? account?.prefix ?? parsed.title
         return QuickEntryNaturalResult(
             title: title, amount: account == nil ? amount?.amount ?? parsed.amount : amount?.amount,
             kind: parsed.kind, date: parsed.date,
-            categoryID: exactID(title, in: categories), accountID: account?.id, hasAmbiguousAmount: false
+            categoryID: exactID(title, in: categories), accountID: account?.id, destinationAccountID: nil,
+            requiresSourceAccount: requiresSource, hasAmbiguousAmount: false
         )
+    }
+
+    private struct AccountMatch {
+        let id: UUID?
+        let priority: Int
+    }
+
+    private static func naturalTransfer(
+        in text: String, accounts: [(id: UUID, name: String)], now: Date, calendar: Calendar
+    ) -> (sourceID: UUID?, destinationID: UUID?, amount: Money?, ambiguousAmount: Bool)? {
+        guard let from = text.range(of: transferSourceCue, options: .regularExpression) else { return nil }
+        let names = accounts.map { (id: $0.id, words: accountWords($0.name)) }
+        let body = String(text[from.upperBound...])
+        let source = body as NSString
+        let splits = transferDestinationCue.matches(in: body, range: NSRange(location: 0, length: source.length)).map {
+            (name: source.substring(to: $0.range.location), remainder: source.substring(from: NSMaxRange($0.range)))
+        }
+        let candidates = splits.map { (match: accountMatch($0.name, names: names), split: $0) }
+        let sourceMatch = candidates.max {
+            ($0.match?.priority ?? 0, $0.split.name.count) < ($1.match?.priority ?? 0, $1.split.name.count)
+        }
+        guard let sourceMatch else {
+            return (accountMatch(body, names: names)?.id, nil, nil, false)
+        }
+
+        let target = sourceMatch.split.remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The account with the longer name wins at the same priority, including names ending in digits.
+        let matches = target.split(whereSeparator: \.isWhitespace).reversed().compactMap { word -> (AccountMatch, String)? in
+            let name = String(target[..<word.endIndex])
+            guard let match = accountMatch(name, names: names) else { return nil }
+            return (match, String(target[word.endIndex...]))
+        }
+        guard let destination = matches.max(by: { $0.0.priority < $1.0.priority }) else {
+            return (sourceMatch.match?.id, nil, nil, false)
+        }
+        let amount = parseAmount(destination.1)
+        let ambiguous = amount == nil && naturalAmount(in: destination.1, now: now, calendar: calendar)?.ambiguous == true
+        return (sourceMatch.match?.id, destination.0.id, amount, ambiguous)
+    }
+
+    private static func accountMatch(_ query: String, names: [(id: UUID, words: [Substring])]) -> AccountMatch? {
+        let words = accountWords(query)
+        guard !words.isEmpty else { return nil }
+        for query in [words, Array(words.dropFirst())] {
+            guard !query.isEmpty else { continue }
+            let exact = names.filter { $0.words == query }
+            if !exact.isEmpty { return AccountMatch(id: exact.count == 1 ? exact[0].id : nil, priority: 3) }
+            let inflected = names.filter { $0.words.count == query.count && zip($0.words, query).allSatisfy(accountWordsMatch) }
+            if !inflected.isEmpty { return AccountMatch(id: inflected.count == 1 ? inflected[0].id : nil, priority: 2) }
+            if !accountLabels.contains(query[0]) {
+                let abbreviated = names.filter {
+                    query.count < $0.words.count && zip($0.words, query).allSatisfy(accountWordsMatch)
+                }
+                if !abbreviated.isEmpty {
+                    return AccountMatch(id: abbreviated.count == 1 ? abbreviated[0].id : nil, priority: 1)
+                }
+            }
+            if !accountLabels.contains(words[0]) { break }
+        }
+        return nil
+    }
+
+    private static func accountWords(_ text: String) -> [Substring] {
+        text.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .split { !$0.isLetter && !$0.isNumber }
+    }
+
+    private static func accountWordsMatch(_ name: Substring, _ query: Substring) -> Bool {
+        if name == query { return true }
+        let prefix = zip(name, query).prefix { $0.0 == $0.1 }.map { $0.0 }
+        guard prefix.count >= 4, prefix.allSatisfy(\.isLetter) else { return false }
+        return (max(4, prefix.count - 2)...prefix.count).contains { stemLength in
+            let nameEnding = name.dropFirst(stemLength)
+            let queryEnding = query.dropFirst(stemLength)
+            return nounEndings.contains(nameEnding) && nounEndings.contains(queryEnding)
+                || adjectiveEndings.contains(nameEnding) && adjectiveEndings.contains(queryEnding)
+        }
     }
 
     private static func exactID(_ name: String, in choices: [(id: UUID, name: String)]) -> UUID? {
@@ -474,8 +570,20 @@ public enum QuickEntryParser {
     ]
     private static let multiplierPattern = alternatives(multipliers.keys)
     private static let moneyUnit = "(?:" + multiplierPattern + "|" + currency + ")" + wordEnd
-    private static let incomingAccountCue = #"(?i)(?:^|\s)на\s+(?:сч[её]т|карту)$"#
-    private static let outgoingAccountCue = #"(?i)(?:^|\s)с(?:о)?\s+(?:сч[её]та|карты)$"#
+    private static let incomingAccountPhrase = #"(?i)(?:^|\s)на\s+(?:сч[её]т|карту)"# + wordEnd
+    private static let outgoingAccountPhrase = #"(?i)(?:^|\s)с(?:о)?\s+(?:сч[её]та|карты)"# + wordEnd
+    private static let incomingAccountCue = incomingAccountPhrase + "$"
+    private static let outgoingAccountCue = outgoingAccountPhrase + "$"
+    private static let transferSourceCue = #"(?i)^с(?:о)?(?:\s+|$)"#
+    private static let transferDestinationCue = regex(#"\s+(?:на|в)(?:\s+|$)"#)
+    private static let accountLabels: Set<Substring> = ["счет", "счета", "карта", "карты", "карту"]
+    private static let nounEndings: Set<Substring> = [
+        "", "а", "я", "у", "ю", "е", "ы", "и", "о", "ом", "ем", "ов", "ев", "ей", "ам", "ям", "ах", "ях", "ами", "ями"
+    ]
+    private static let adjectiveEndings: Set<Substring> = [
+        "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие", "ых", "их", "ого", "его", "ой", "ей",
+        "ым", "им", "ую", "юю", "ыми", "ими"
+    ]
     private static let kinds: [String: EntryKind] = [
         "доход": .income, "расход": .expense, "перевод": .transfer, "долг": .debtIn
     ]

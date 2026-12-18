@@ -233,6 +233,75 @@ func naturalEntrySeparatesKnownCategoryFromTheMerchant(input: String) {
     #expect(noAmount.accountID == card.id)
 }
 
+@Test func naturalTransferUpdatesBothAccountsAndAmountAsThePhraseChanges() {
+    let source = Account(name: "Обязательные платежи")
+    let destination = Account(name: "Яндекс")
+    let accounts = [source, destination]
+    let phrase = "перевод с обязательных на яндекс"
+    let previews: [(String, Money?, Date?)] = [
+        ("", nil, nil), (" 5", 500, nil), (" 50", 5_000, nil), (" 500", 50_000, nil),
+        (" 500 сегодня", 50_000, quickDate(2026, 12, 7)),
+        (" 550 вчера", 55_000, quickDate(2026, 12, 6))
+    ]
+    for (suffix, amount, date) in previews {
+        let parsed = QuickEntryParser.parseNatural(
+            phrase + suffix, categories: [], accounts: accounts, now: quickToday, calendar: quickEntryCalendar
+        )
+        #expect(parsed.kind == .transfer)
+        #expect(parsed.accountID == source.id)
+        #expect(parsed.destinationAccountID == destination.id)
+        #expect(parsed.amount == amount)
+        #expect(parsed.date == date)
+        #expect(parsed.requiresSourceAccount)
+    }
+}
+
+@Test func naturalTransferLeavesAmbiguousOrMissingAccountNamesUnselected() {
+    let source = Account(name: "Обязательные платежи")
+    let otherSource = Account(name: "Обязательные расходы")
+    let destination = Account(name: "Яндекс")
+    let duplicateDestination = Account(name: "Яндекс")
+    let accounts = [source, otherSource, destination, duplicateDestination]
+    let ambiguous = QuickEntryParser.parseNatural(
+        "перевод с обязательных на яндекс 500", categories: [], accounts: accounts
+    )
+    #expect(ambiguous.accountID == nil)
+    #expect(ambiguous.destinationAccountID == nil)
+    #expect(ambiguous.amount == 50_000)
+
+    let unfinished = QuickEntryParser.parseNatural(
+        "перевод с обязательных платежей на Янд", categories: [], accounts: [source, destination]
+    )
+    #expect(unfinished.accountID == source.id)
+    #expect(unfinished.destinationAccountID == nil)
+}
+
+@Test func naturalTransferDoesNotTreatAccountNumberAsTheAmount() {
+    let source = Account(name: "Карта 456")
+    let destination = Account(name: "Карта 123")
+    let other = Account(name: "Карта")
+    let accounts = [other, source, destination]
+    let phrase = "перевод с карты 456 на карту 123"
+    let noAmount = QuickEntryParser.parseNatural(phrase, categories: [], accounts: accounts)
+    #expect(noAmount.accountID == source.id)
+    #expect(noAmount.destinationAccountID == destination.id)
+    #expect(noAmount.amount == nil)
+
+    let withAmount = QuickEntryParser.parseNatural(phrase + " 1 500,25", categories: [], accounts: accounts)
+    #expect(withAmount.destinationAccountID == destination.id)
+    #expect(withAmount.amount == 150_025)
+}
+
+@Test func naturalEntryDistinguishesAnUnknownNamedAccountFromAnUnspecifiedAccount() {
+    let account = Account(name: "Карта")
+    let ordinary = QuickEntryParser.parseNatural("Кофе 500", categories: [], accounts: [account])
+    #expect(!ordinary.requiresSourceAccount)
+
+    let named = QuickEntryParser.parseNatural("Кофе 500 со счёта Резерв", categories: [], accounts: [account])
+    #expect(named.requiresSourceAccount)
+    #expect(named.accountID == nil)
+}
+
 @Test func naturalEntryAvoidsChoosingBetweenIndependentAmounts() {
     let coffee = Category(name: "Кофе", kind: .expense, icon: "cup.and.saucer", color: "brown")
     let many = QuickEntryParser.parseNatural("500 продукты, 200 кофе", categories: [coffee], accounts: [])

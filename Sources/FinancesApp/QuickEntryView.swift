@@ -7,15 +7,18 @@ struct QuickEntryView: View {
     var onClose: () -> Void
 
     @ObservedObject private var connection = ChatGPTConnection.shared
+    @AppStorage("quickEntry.automaticChatGPT") private var automaticChatGPT = false
+    @State private var ai = QuickEntryAI()
     @State private var text = ""
     @State private var recognizedText: String?
-    @State private var kind = EntryKind.expense
-    @State private var date = Date()
+    @State private var baseKind = EntryKind.expense
+    @State private var baseDate = Date()
     @State private var category = CategorySelection.automatic
     @State private var accountID: UUID?
-    @State private var destinationID: UUID?
-    @State private var debtDirection = DebtDirection.iOwe
-    @State private var dueDate: Date?
+    @State private var chosenDestinationID: UUID?
+    @State private var chosenDebtDirection: DebtDirection?
+    @State private var chosenDueDate: Date?
+    @State private var choseDueDate = false
     @State private var highlightedSuggestion: UUID?
     @State private var distributes = false
     @State private var allocationRows: [AllocationRow] = []
@@ -25,30 +28,38 @@ struct QuickEntryView: View {
     @State private var choseInlineOption = false
     @State private var choseKind = false
     @State private var choseDate = false
-    @State private var choseDebtDirection = false
-    @State private var interpretationTask: Task<Void, Never>?
-    @State private var review: EntryReview?
+    @State private var livePhrase: LivePhrase?
+    @State private var manualRequest: UUID?
+    @State private var runningRequest: Interpretation?
     @FocusState private var inputFocused: Bool
 
     private enum CategorySelection {
         case automatic, explicit(UUID?)
     }
 
-    private struct EntryReview {
-        var title: String
-        var amountText: String
-        let message: String?
-        let original: Metadata
+    private struct LivePhrase {
+        let text: String
+        var local: QuickEntryNaturalResult
+        var model: QuickEntryAIResult?
+        var editedTitle: String?
+        var editedAmount: String?
+        var message: String?
+
+        var title: String { editedTitle ?? model?.title ?? local.title }
+        var amountText: String {
+            editedAmount ?? (local.amount ?? model?.amount).map {
+                (Decimal($0) / 100).formatted(.number.grouping(.never).locale(Locale(identifier: "ru_RU")))
+            } ?? ""
+        }
+        var amount: Money? {
+            if let editedAmount { return QuickEntryParser.parseAmount(editedAmount) }
+            return local.amount ?? model?.amount
+        }
     }
 
-    private struct Metadata {
-        let kind: EntryKind
-        let date: Date
-        let category: CategorySelection
-        let accountID: UUID?
-        let destinationID: UUID?
-        let debtDirection: DebtDirection
-        let dueDate: Date?
+    private struct Interpretation: Equatable {
+        let text: String
+        let manualRequest: UUID?
     }
 
     private struct Suggestion: Identifiable {
@@ -102,16 +113,15 @@ struct QuickEntryView: View {
 
     private var fields: some View {
         let parsed = QuickEntryParser.parse(text)
+        let request = interpretationRequest
         return VStack(alignment: .leading, spacing: 10) {
             entryField(parsed)
 
-            if let review = Binding($review) { reviewFields(review) }
+            if let review { reviewFields(review) }
             metadataRow(parsed)
-                .disabled(interpretationTask != nil)
 
-            if interpretationTask != nil {
-                Button("Продолжить без ChatGPT", action: reviewLocally)
-                    .financeLinkStyle()
+            if review != nil, connection.isConnected {
+                chatGPTControls
             }
 
             if review == nil, let command = pickerCommand(for: parsed) {
@@ -125,7 +135,6 @@ struct QuickEntryView: View {
                     debtFields
                 }
             }
-            .disabled(interpretationTask != nil)
 
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
@@ -141,8 +150,6 @@ struct QuickEntryView: View {
         .foregroundStyle(Palette.text)
         .onAppear { inputFocused = true }
         .onChange(of: text) { _, value in
-            cancelInterpretation()
-            discardReview()
             highlightedSuggestion = nil
             if recognizedText == value {
                 recognizedText = nil
@@ -150,10 +157,23 @@ struct QuickEntryView: View {
             }
             recognizedText = nil
             error = nil
+            refreshLivePhrase()
             recognizeMetadata(in: value)
         }
+        .onChange(of: connection.isConnected) { _, connected in
+            if !connected {
+                manualRequest = nil
+                livePhrase?.model = nil
+                livePhrase?.message = nil
+            }
+        }
+        .onChange(of: request) { _, request in
+            if runningRequest != request { runningRequest = nil }
+        }
         .onChange(of: allocationRows) { _, _ in error = nil }
-        .onDisappear(perform: cancelInterpretation)
+        .task(id: request) {
+            if let request { await interpret(request) }
+        }
         .task(id: text) {
             guard !text.isEmpty else { return }
             do {
@@ -184,17 +204,11 @@ struct QuickEntryView: View {
 
             let action = submitTitle(for: parsed)
             Button(action: submit) {
-                if interpretationTask != nil {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Распознавание операции")
-                } else {
-                    Text(action)
-                }
+                Text(action)
             }
             .buttonStyle(FinanceButtonStyle(primary: true))
-            .help(action == "Разобрать" && connection.isConnected ? "Разобрать с ChatGPT (Enter)" : "\(action) (Enter)")
-            .disabled(didSave || interpretationTask != nil)
+            .help("\(action) (Enter)")
+            .disabled(didSave || phrase.isEmpty || (review != nil && !isReadyToSave(parsed)))
         }
         .padding(.horizontal, 12)
         .frame(height: 48)
@@ -207,37 +221,66 @@ struct QuickEntryView: View {
     }
 
     private func submitTitle(for parsed: QuickEntryParseResult) -> String {
-        if review == nil {
-            if pickerCommand(for: parsed) != nil { return "Выбрать" }
-            if !usesInlinePicker(parsed) { return "Разобрать" }
-        }
+        if review == nil, pickerCommand(for: parsed) != nil { return "Выбрать" }
         return isPlanned ? "Запланировать" : "Записать"
     }
 
-    private func reviewFields(_ review: Binding<EntryReview>) -> some View {
+    private func reviewFields(_ review: LivePhrase) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
-                TextField("Название операции", text: review.title)
+                TextField(kind == .transfer ? "Перевод" : "Название операции", text: Binding(get: { self.review?.title ?? "" }, set: {
+                    livePhrase?.editedTitle = $0
+                    error = nil
+                }))
                     .accessibilityLabel("Название операции")
                     .textFieldStyle(.plain)
                     .compactFinanceField()
                     .onSubmit(submit)
-                TextField("Сумма, ₽", text: review.amountText)
+                TextField("Сумма, ₽", text: Binding(get: { self.review?.amountText ?? "" }, set: {
+                    livePhrase?.editedAmount = $0
+                    error = nil
+                }))
                     .accessibilityLabel("Сумма в рублях")
                     .textFieldStyle(.plain)
                     .compactFinanceField()
                     .frame(width: 105)
                     .onSubmit(submit)
             }
-            if let message = review.wrappedValue.message {
+            if let message = review.message ?? (review.local.hasAmbiguousAmount && review.amount == nil
+                                                 ? "Укажите сумму одной операции." : nil) {
                 Text(message)
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onChange(of: review.wrappedValue.amountText) { _, _ in error = nil }
-        .onChange(of: review.wrappedValue.title) { _, _ in error = nil }
+    }
+
+    private var chatGPTControls: some View {
+        HStack {
+            if let runningRequest, runningRequest == interpretationRequest {
+                ProgressView().controlSize(.small)
+                Text("ChatGPT уточняет поля")
+            } else {
+                Button("Уточнить с ChatGPT") { manualRequest = UUID() }
+                    .financeLinkStyle()
+                    .disabled(review?.model != nil || phrase.count > 1_000)
+                    .help(chatGPTDataHint)
+                    .accessibilityHint(chatGPTDataHint)
+            }
+            Spacer()
+            Toggle("ChatGPT при вводе", isOn: $automaticChatGPT)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help(chatGPTDataHint)
+                .accessibilityHint(chatGPTDataHint)
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Palette.muted)
+    }
+
+    private var chatGPTDataHint: String {
+        "Отправляет в ChatGPT фразу, названия категорий и упомянутых счетов."
     }
 
     @ViewBuilder
@@ -275,8 +318,8 @@ struct QuickEntryView: View {
     private var operationDatePicker: some View {
         FinanceDateField(
             selection: Binding(get: { date }, set: {
-                if review == nil { choseDate = true }
-                date = $0
+                choseDate = true
+                baseDate = $0
                 error = nil
             }),
             quickDates: false,
@@ -287,8 +330,10 @@ struct QuickEntryView: View {
     private var kindPicker: some View {
         FinanceSelect(
             selection: Binding(get: { kind }, set: {
-                if review == nil { choseKind = true }
+                if kind != $0 { category = .automatic }
+                choseKind = true
                 setKind($0)
+                refreshLivePhrase()
                 inputFocused = true
             }),
             choices: [
@@ -331,7 +376,7 @@ struct QuickEntryView: View {
 
     private func destinationPicker(_ parsed: QuickEntryParseResult) -> some View {
         FinanceSelect(
-            selection: Binding(get: { destinationID }, set: { destinationID = $0; error = nil; inputFocused = true }),
+            selection: Binding(get: { destinationID }, set: { chosenDestinationID = $0; error = nil; inputFocused = true }),
             choices: accountOptions(accounts.filter { $0.id != sourceID(for: parsed) }),
             placeholder: "Куда перевести",
             label: "Счёт назначения"
@@ -398,7 +443,7 @@ struct QuickEntryView: View {
     }
 
     private func distributionSection(_ parsed: QuickEntryParseResult) -> some View {
-        let entryAmount = review == nil ? parsed.amount : review.flatMap { QuickEntryParser.parseAmount($0.amountText) }
+        let entryAmount = review == nil ? parsed.amount : review?.amount
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
                 Image(systemName: "arrow.branch").foregroundStyle(Palette.accent)
@@ -525,8 +570,7 @@ struct QuickEntryView: View {
         FinanceLayout.rowOnDesktop(spacing: 7, alignment: .center) {
             FinanceSegments(
                 selection: Binding(get: { debtDirection }, set: {
-                    if review == nil { choseDebtDirection = true }
-                    debtDirection = $0
+                    chosenDebtDirection = $0
                     error = nil
                 }),
                 choices: [
@@ -537,7 +581,11 @@ struct QuickEntryView: View {
             )
             HStack(spacing: 7) {
                 FinanceDateField(
-                    selection: Binding(get: { dueDate ?? date }, set: { dueDate = $0; error = nil }),
+                    selection: Binding(get: { dueDate ?? date }, set: {
+                        choseDueDate = true
+                        chosenDueDate = $0
+                        error = nil
+                    }),
                     range: Calendar.current.startOfDay(for: date)...Date.distantFuture,
                     quickDates: false,
                     label: "Дата возврата",
@@ -547,7 +595,8 @@ struct QuickEntryView: View {
                 .frame(width: FinanceLayout.isPhone ? nil : 148)
                 if dueDate != nil {
                     Button {
-                        dueDate = nil
+                        choseDueDate = true
+                        chosenDueDate = nil
                         error = nil
                     } label: {
                         Image(systemName: "xmark.circle")
@@ -562,6 +611,22 @@ struct QuickEntryView: View {
     }
 
     private var accounts: [Account] { store.book.activeAccounts }
+    private var phrase: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var review: LivePhrase? { livePhrase?.text == phrase ? livePhrase : nil }
+    private var suggestedKind: EntryKind? { review?.local.kind ?? review?.model?.kind }
+    private var kind: EntryKind {
+        guard !choseKind, let suggestedKind else { return baseKind }
+        return suggestedKind == .debtOut ? .debtIn : suggestedKind
+    }
+    private var date: Date { choseDate ? baseDate : review?.local.date ?? review?.model?.date ?? baseDate }
+    private var debtDirection: DebtDirection {
+        chosenDebtDirection ?? (suggestedKind == .debtOut ? .owedToMe : .iOwe)
+    }
+    private var dueDate: Date? { choseDueDate ? chosenDueDate : review?.model?.dueDate }
+    private var destinationID: UUID? {
+        activeAccountID(chosenDestinationID ?? review?.local.destinationAccountID ?? review?.model?.destinationID)
+    }
+
     private var isDebt: Bool { kind == .debtIn }
     private var supportsCategory: Bool { kind == .income || kind == .expense }
     private var isPlanned: Bool {
@@ -598,7 +663,7 @@ struct QuickEntryView: View {
 
     private func recognizeMetadata(in candidate: String, completeTrailingToken: Bool = false) {
         let parsed = QuickEntryParser.parse(candidate, completeTrailingToken: completeTrailingToken)
-        guard review == nil, usesInlinePicker(parsed) else { return }
+        guard usesInlinePicker(parsed) else { return }
         applyMetadata(parsed)
         updateRecognizedText(parsed.text)
     }
@@ -611,12 +676,12 @@ struct QuickEntryView: View {
 
     private func applyMetadata(_ parsed: QuickEntryParseResult) {
         if let parsedKind = parsed.kind { setKind(parsedKind) }
-        if let parsedDate = parsed.date { date = parsedDate }
+        if let parsedDate = parsed.date { baseDate = parsedDate }
     }
 
     private func setKind(_ value: EntryKind) {
-        guard kind != value else { return }
-        kind = value
+        guard baseKind != value else { return }
+        baseKind = value
         category = .automatic
         highlightedSuggestion = nil
         error = nil
@@ -704,7 +769,7 @@ struct QuickEntryView: View {
 
     private func selectAccount(_ selected: UUID?, parsed: QuickEntryParseResult) {
         accountID = selected
-        if selected == destinationID { destinationID = nil }
+        if selected == chosenDestinationID { chosenDestinationID = nil }
         if review == nil, parsed.accountQuery != nil {
             choseInlineOption = true
             text = parsed.removingCommand(.account, preservingTrailingSpace: true)
@@ -734,10 +799,17 @@ struct QuickEntryView: View {
     }
 
     private func sourceID(for parsed: QuickEntryParseResult) -> UUID? {
-        if review != nil { return accountID }
+        if let review {
+            let suggested = activeAccountID(accountID ?? review.local.accountID ?? review.model?.accountID)
+            return kind == .transfer || review.local.requiresSourceAccount ? suggested : suggested ?? defaultAccountID
+        }
         return resolvedSuggestion(for: .account, parsed: parsed)?.id
-            ?? accounts.first(where: { $0.id == accountID })?.id
+            ?? activeAccountID(accountID)
             ?? defaultAccountID
+    }
+
+    private func activeAccountID(_ id: UUID?) -> UUID? {
+        accounts.first(where: { $0.id == id })?.id
     }
 
     private var defaultAccountID: UUID? { accounts.first(where: \.isSpendable)?.id ?? accounts.first?.id }
@@ -745,8 +817,13 @@ struct QuickEntryView: View {
     private func selectedCategoryID(for parsed: QuickEntryParseResult) -> UUID? {
         if review == nil, let selected = resolvedSuggestion(for: .category, parsed: parsed) { return selected.id }
         switch category {
-        case .explicit(let id): return id
-        case .automatic: return categories.first { equals($0.name, parsed.title) }?.id
+        case .explicit(let id) where id == nil || categories.contains(where: { $0.id == id }): return id
+        default:
+            if let review {
+                return [review.local.categoryID, review.model?.categoryID].compactMap { $0 }
+                    .first { id in categories.contains(where: { $0.id == id }) }
+            }
+            return categories.first { equals($0.name, parsed.title) }?.id
         }
     }
 
@@ -788,19 +865,30 @@ struct QuickEntryView: View {
     }
 
     private func submit() {
-        guard !didSave, interpretationTask == nil else { return }
+        guard !didSave else { return }
         let parsed = QuickEntryParser.parse(text, completeTrailingToken: true)
 
+        refreshLivePhrase(parsed: parsed)
         if let review {
-            guard let amount = QuickEntryParser.parseAmount(review.amountText) else {
+            guard let amount = review.amount else {
                 error = "Укажите положительную сумму."
                 return
+            }
+            guard sourceID(for: parsed) != nil else {
+                error = "Выберите счёт."
+                return
+            }
+            if kind == .transfer {
+                guard let destinationID, destinationID != sourceID(for: parsed) else {
+                    error = "Выберите разные счета для перевода."
+                    return
+                }
             }
             persist(title: review.title, amount: amount, parsed: parsed)
             return
         }
-        if !usesInlinePicker(parsed) {
-            interpretPhrase()
+        guard !phrase.isEmpty else {
+            error = "Введите сумму и описание операции."
             return
         }
 
@@ -830,110 +918,75 @@ struct QuickEntryView: View {
         persist(title: parsed.title, amount: parsed.amount, parsed: parsed)
     }
 
-    private func interpretPhrase() {
-        let submitted = text
-        let phrase = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !phrase.isEmpty else {
-            error = "Введите сумму и описание операции."
+    private func isReadyToSave(_ parsed: QuickEntryParseResult) -> Bool {
+        guard review?.amount != nil, let source = sourceID(for: parsed) else { return false }
+        return kind != .transfer || destinationID.map { $0 != source } == true
+    }
+
+    private func refreshLivePhrase(parsed: QuickEntryParseResult? = nil) {
+        let input = phrase
+        let parsed = parsed ?? QuickEntryParser.parse(text, completeTrailingToken: true)
+        guard !input.isEmpty, !usesInlinePicker(parsed) else {
+            livePhrase = nil
+            manualRequest = nil
             return
         }
-        error = nil
-        let availableAccounts = accounts
-        let availableCategories = store.book.categories
         let local = QuickEntryParser.parseNatural(
-            phrase, categories: availableCategories, accounts: availableAccounts, defaultKind: kind, now: .now
+            input, categories: store.book.categories, accounts: accounts, defaultKind: baseKind
         )
-        guard connection.isConnected else {
-            prepareReview(local, model: nil)
-            return
-        }
-
-        interpretationTask = Task {
-            defer { if !Task.isCancelled { interpretationTask = nil } }
-            do {
-                let result = try await QuickEntryAI().interpret(phrase, accounts: availableAccounts, categories: availableCategories)
-                guard !Task.isCancelled, text == submitted else { return }
-                prepareReview(local, model: connection.isConnected ? result : nil)
-            } catch QuickEntryAIError.unrecognized {
-                guard !Task.isCancelled, text == submitted else { return }
-                error = "Не удалось выделить одну операцию. Уточните фразу и сумму."
-            } catch {
-                guard !Task.isCancelled, text == submitted else { return }
-                prepareReview(local, model: nil, message: "ChatGPT не смог разобрать фразу. Проверьте поля.")
-            }
-        }
-    }
-
-    private func reviewLocally() {
-        cancelInterpretation()
-        let local = QuickEntryParser.parseNatural(text, categories: store.book.categories, accounts: accounts, defaultKind: kind)
-        prepareReview(local, model: nil)
-    }
-
-    private func prepareReview(_ local: QuickEntryNaturalResult, model: QuickEntryAIResult?, message: String? = nil) {
-        let original = Metadata(kind: kind, date: date, category: category, accountID: accountID,
-                                destinationID: destinationID, debtDirection: debtDirection, dueDate: dueDate)
-        let interpretedKind = local.kind ?? model?.kind
-        if !choseKind, let interpretedKind {
-            setKind(interpretedKind == .debtOut ? .debtIn : interpretedKind)
-        }
-        if !choseDate, let suggestedDate = local.date ?? model?.date { date = suggestedDate }
-        if isDebt {
-            if !choseDebtDirection, interpretedKind == .debtIn || interpretedKind == .debtOut {
-                debtDirection = interpretedKind == .debtOut ? .owedToMe : .iOwe
-            }
-            if dueDate == nil { dueDate = model?.dueDate }
-        }
-        if accountID == nil {
-            accountID = local.accountID ?? model?.accountID ?? defaultAccountID
-        }
-        if kind == .transfer, destinationID == nil, let target = model?.destinationID, target != accountID {
-            destinationID = target
-        }
-        if supportsCategory, case .automatic = category {
-            let candidates = [local.categoryID, model?.categoryID].compactMap { $0 }
-            category = .explicit(candidates.first { id in categories.contains(where: { $0.id == id }) })
-        }
-
-        let amount: Money?
-        if let model {
-            amount = model.amount.map { local.amount ?? $0 }
+        if livePhrase?.text == input {
+            livePhrase?.local = local
         } else {
-            amount = local.amount
+            livePhrase = LivePhrase(text: input, local: local)
+            manualRequest = nil
         }
-        let title = model?.title ?? local.title
-        let amountText = amount.map {
-            (Decimal($0) / 100).formatted(.number.grouping(.never).locale(Locale(identifier: "ru_RU")))
-        } ?? ""
-        review = EntryReview(title: title, amountText: amountText,
-                             message: message ?? (local.hasAmbiguousAmount && amount == nil ? "Укажите сумму одной операции." : nil),
-                             original: original)
-        inputFocused = true
     }
 
-    private func cancelInterpretation() {
-        interpretationTask?.cancel()
-        interpretationTask = nil
+    private var interpretationRequest: Interpretation? {
+        guard !didSave, connection.isConnected, let review, review.model == nil, review.text.count <= 1_000 else { return nil }
+        if let manualRequest {
+            return Interpretation(text: review.text, manualRequest: manualRequest)
+        }
+        guard automaticChatGPT, review.message == nil, shouldAskChatGPT(for: review) else { return nil }
+        return Interpretation(text: review.text, manualRequest: nil)
     }
 
-    private func discardReview() {
-        guard let original = review?.original else { return }
-        review = nil
-        kind = original.kind
-        date = original.date
-        category = original.category
-        accountID = original.accountID
-        destinationID = original.destinationID
-        debtDirection = original.debtDirection
-        dueDate = original.dueDate
+    private func shouldAskChatGPT(for review: LivePhrase) -> Bool {
+        guard !review.local.hasAmbiguousAmount,
+              review.text.split(whereSeparator: \.isWhitespace).count >= 2 else { return false }
+        let parsed = QuickEntryParser.parse(text)
+        if !isReadyToSave(parsed) { return true }
+        return supportsCategory && categoryIsAutomatic && selectedCategoryID(for: parsed) == nil
+    }
+
+    private var categoryIsAutomatic: Bool {
+        if case .automatic = category { return true }
+        return false
+    }
+
+    private func interpret(_ request: Interpretation) async {
+        defer {
+            if !Task.isCancelled, runningRequest == request { runningRequest = nil }
+        }
+        do {
+            if request.manualRequest == nil { try await Task.sleep(for: .milliseconds(800)) }
+            guard !Task.isCancelled, interpretationRequest == request else { return }
+            runningRequest = request
+            livePhrase?.message = nil
+            let result = try await ai.interpret(request.text, accounts: accounts, categories: store.book.categories)
+            guard !Task.isCancelled, interpretationRequest == request else { return }
+            livePhrase?.model = result
+        } catch QuickEntryAIError.unrecognized {
+            guard !Task.isCancelled, interpretationRequest == request else { return }
+            livePhrase?.message = "ChatGPT не выделил одну операцию. Проверьте фразу и поля."
+        } catch {
+            guard !Task.isCancelled, interpretationRequest == request else { return }
+            livePhrase?.message = "ChatGPT не смог разобрать фразу. Проверьте поля."
+        }
     }
 
     private func persist(title: String, amount: Money?, parsed: QuickEntryParseResult) {
         let selectedCategory = supportsCategory ? selectedCategoryID(for: parsed) : nil
-        if review != nil, let selectedCategory, !categories.contains(where: { $0.id == selectedCategory }) {
-            error = "Выберите категорию заново."
-            return
-        }
         guard let allocations = parsedAllocations else {
             error = allocationRows.isEmpty ? "Добавьте счёт для распределения." : "Укажите положительные доли, в сумме до 100%."
             return
@@ -960,10 +1013,6 @@ struct QuickEntryView: View {
     }
 
     private func cancelOrDismissPicker() {
-        if interpretationTask != nil {
-            cancelInterpretation()
-            return
-        }
         let parsed = QuickEntryParser.parse(text)
         if review == nil, let command = pickerCommand(for: parsed) {
             text = parsed.removingCommand(command, preservingTrailingSpace: true)
