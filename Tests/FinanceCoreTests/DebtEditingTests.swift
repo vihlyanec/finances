@@ -78,6 +78,67 @@ private let repaymentDate = debtCalendar.date(byAdding: .day, value: 1, to: loan
     #expect(ledger == before)
 }
 
+@Test func deletingADebtReversesOnlyItsOwnPostingsAcrossAccounts() throws {
+    let source = Account(name: "Выдача", openingBalance: 100_000)
+    let destination = Account(name: "Возвраты", openingBalance: 40_000)
+    let removed = Debt(name: "Первый займ", direction: .owedToMe, amount: 25_000, date: loanDate)
+    let kept = Debt(name: "Второй займ", direction: .iOwe, amount: 3_000, date: loanDate)
+    let repayment = Entry(kind: removed.direction.repaymentKind, title: "Частичный возврат",
+                          amount: 5_000, date: repaymentDate, accountID: destination.id, debtID: removed.id)
+    let expense = Entry(kind: .expense, title: "Покупка", amount: 2_500, date: repaymentDate, accountID: source.id)
+    var ledger = Ledger()
+    ledger.accounts = [source, destination]
+    try ledger.saveDebt(removed, principalAccountID: source.id, now: loanDate, calendar: debtCalendar)
+    try ledger.saveDebt(kept, principalAccountID: destination.id, now: loanDate, calendar: debtCalendar)
+    try ledger.add(repayment, calendar: debtCalendar)
+    try ledger.add(expense, calendar: debtCalendar)
+    let principal = try #require(ledger.debtPrincipal(for: removed))
+    let keptPrincipal = try #require(ledger.debtPrincipal(for: kept))
+    let baseline = ledger
+
+    try ledger.deleteDebt(removed, expectingEntries: [repayment, principal], calendar: debtCalendar)
+    #expect(ledger.debts == [kept])
+    #expect(ledger.entries == [keptPrincipal, expense])
+    #expect(Set(ledger.deletedEntryIDs ?? []) == [principal.id, repayment.id])
+    #expect(ledger.balance(for: source.id, through: repaymentDate) == 97_500)
+    #expect(ledger.balance(for: destination.id, through: repaymentDate) == 43_000)
+
+    var remote = baseline
+    let income = Entry(kind: .income, title: "Другой доход", amount: 1_000,
+                       date: repaymentDate, accountID: source.id)
+    try remote.add(income, calendar: debtCalendar)
+    let merged = try Ledger.reconcilingSync(local: ledger, remote: remote, baseline: baseline)
+    #expect(merged.debts == [kept])
+    #expect(merged.entries.map(\.id) == [keptPrincipal.id, expense.id, income.id])
+    #expect(merged.balance(for: source.id, through: repaymentDate) == 98_500)
+}
+
+@Test func deletingADebtWithAStaleConfirmationKeepsTheDebtAndNewPayment() throws {
+    let account = Account(name: "Счёт")
+    let debt = Debt(name: "Займ", direction: .iOwe, amount: 25_000, date: loanDate)
+    var ledger = Ledger()
+    ledger.accounts = [account]
+    try ledger.saveDebt(debt, principalAccountID: nil, now: loanDate, calendar: debtCalendar)
+    let baseline = ledger
+    let payment = Entry(kind: debt.direction.repaymentKind, title: "Новый возврат",
+                        amount: 5_000, date: repaymentDate, accountID: account.id, debtID: debt.id)
+    try ledger.add(payment, calendar: debtCalendar)
+    let before = ledger
+
+    #expect(throws: DebtEditError.changed) {
+        try ledger.deleteDebt(debt, expectingEntries: [], calendar: debtCalendar)
+    }
+    #expect(ledger == before)
+
+    var deletion = baseline
+    try deletion.deleteDebt(debt, expectingEntries: [], calendar: debtCalendar)
+    #expect(deletion.debts.isEmpty)
+    #expect(deletion.deletedEntryIDs == nil)
+    #expect(throws: LedgerSyncConflict.inconsistentBook(section: "Долги")) {
+        try Ledger.reconcilingSync(local: deletion, remote: ledger, baseline: baseline)
+    }
+}
+
 @Test func postingTheSameLegacyLoanOnTwoDevicesDoesNotDoubleItsDebit() throws {
     let account = Account(name: "Счёт", openingBalance: 100_000)
     let alternate = Account(name: "Другой счёт", openingBalance: 100_000)

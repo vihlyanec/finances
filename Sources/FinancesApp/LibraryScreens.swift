@@ -14,6 +14,7 @@ struct LibraryScreen: View {
     @State private var month = Date.now
     @State private var isReorderingAccounts = false
     @State private var accountRemoval: (account: Account, mode: AccountRemoval)?
+    @State private var debtRemoval: (debt: Debt, entries: [Entry])?
 
     var body: some View {
         Group {
@@ -176,7 +177,7 @@ struct LibraryScreen: View {
             Text("Операция").frame(maxWidth: .infinity, alignment: .leading)
             Text("Счёт").frame(width: 168, alignment: .leading)
             Text("Сумма").frame(width: 125, alignment: .trailing)
-            Color.clear.frame(width: 54, height: 1)
+            Color.clear.frame(width: 86, height: 1)
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(Palette.muted)
@@ -198,19 +199,25 @@ struct LibraryScreen: View {
 
     private func operationRow(_ entry: Entry) -> some View {
         let isDistributed = !entry.allocations.isEmpty || entry.goalContribution != nil
-        let expandable = isDistributed || (!canEdit(entry) && !entry.note.isEmpty)
+        let expandable = isDistributed || !entry.note.isEmpty
         let expanded = expandedEntries.contains(entry.id)
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
-                if canEdit(entry) {
-                    Button { openEditor(.editOperation(entry)) } label: {
+                Button { openEditor(.editOperation(entry)) } label: {
+                    HStack(spacing: 10) {
                         operationColumns(entry)
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Palette.muted)
+                            .frame(width: 22)
+                            .accessibilityHidden(true)
                     }
-                    .buttonStyle(LibraryRowButtonStyle())
-                    .accessibilityHint("Изменить операцию")
-                } else {
-                    operationColumns(entry)
+                    .frame(minHeight: FinanceLayout.isPhone ? 44 : 34)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(LibraryRowButtonStyle())
+                .accessibilityHint("Изменить операцию")
+                .help("Изменить операцию")
 
                 if expandable {
                     Button {
@@ -339,13 +346,6 @@ struct LibraryScreen: View {
         .padding(.trailing, 44)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Palette.raised.opacity(0.65))
-    }
-
-    private func canEdit(_ entry: Entry) -> Bool {
-        switch entry.kind {
-        case .income, .expense, .transfer: true
-        case .adjustment, .interest, .debtIn, .debtOut: false
-        }
     }
 
     private func entryAmount(_ entry: Entry) -> String {
@@ -1063,6 +1063,18 @@ struct LibraryScreen: View {
                 if !outgoing.isEmpty { debtGroup("Я должен", items: outgoing, tint: Palette.negative) }
             }
         }
+        .alert("Удалить долг «\(debtRemoval?.debt.name ?? "")»?", isPresented: Binding(
+            get: { debtRemoval != nil }, set: { if !$0 { debtRemoval = nil } }
+        ), presenting: debtRemoval) { removal in
+            Button("Удалить долг", role: .destructive) {
+                store.commit { try $0.deleteDebt(removal.debt, expectingEntries: removal.entries) }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { removal in
+            if !removal.entries.isEmpty {
+                Text("Связанные операции будут удалены из истории. Остатки по затронутым счетам пересчитаются.")
+            }
+        }
     }
 
     private func debtGroup(_ title: String, items: [Debt], tint: Color) -> some View {
@@ -1095,63 +1107,93 @@ struct LibraryScreen: View {
 
     private func debtRow(_ debt: Debt, tint: Color) -> some View {
         let remaining = book.remaining(for: debt)
-        let subtitle = debt.dueDate.map { "К \(shortDate($0))" } ?? "Открыт \(shortDate(debt.date))"
         return FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
-            HStack(spacing: 10) {
-                Button { activeSheet = .debt(debt) } label: {
-                    HStack(spacing: 10) {
-                        Glyph("person.fill", tint: tint, size: 28)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(debt.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Palette.text)
-                                .lineLimit(FinanceLayout.isPhone ? 2 : 1)
-                            if FinanceLayout.isPhone {
-                                Text(subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Palette.muted)
-                            }
+            if FinanceLayout.isPhone {
+                debtDetails(debt, remaining: remaining, tint: tint, compact: true)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    debtDetails(debt, remaining: remaining, tint: tint, compact: false)
+                    debtDetails(debt, remaining: remaining, tint: tint, compact: true)
+                }
+            }
+            HStack(spacing: 4) {
+                Group {
+                    if remaining > 0 {
+                        LibraryAction("Возврат", symbol: "arrow.uturn.left") {
+                            activeSheet = .debtPayment(debt)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text("Погашен")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Palette.positive)
                     }
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(LibraryRowButtonStyle())
-                .accessibilityHint("Изменить долг")
-                if !FinanceLayout.isPhone {
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.muted)
-                        .lineLimit(1)
-                        .frame(width: 116, alignment: .leading)
-                }
-                Text(rub(remaining))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(width: FinanceLayout.isPhone ? nil : 125, alignment: .trailing)
-                    .help(remaining == debt.amount ? "Остаток долга" : "Из \(rub(debt.amount))")
+                .frame(width: FinanceLayout.isPhone ? nil : 84, alignment: .trailing)
+                deleteDebtButton(debt)
             }
-            Group {
-                if remaining > 0 {
-                    LibraryAction("Возврат", symbol: "arrow.uturn.left") {
-                        activeSheet = .debtPayment(debt)
-                    }
-                } else {
-                    Text("Погашен")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Palette.positive)
-                }
-            }
-            .frame(width: FinanceLayout.isPhone ? nil : 97, alignment: .trailing)
             .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, FinanceLayout.isPhone ? 6 : 0)
         .frame(minHeight: 35)
+    }
+
+    private func debtDetails(_ debt: Debt, remaining: Money, tint: Color, compact: Bool) -> some View {
+        let subtitle = debt.dueDate.map { "К \(shortDate($0))" } ?? "Открыт \(shortDate(debt.date))"
+        return HStack(spacing: 10) {
+            Button { activeSheet = .debt(debt) } label: {
+                HStack(spacing: 10) {
+                    Glyph("person.fill", tint: tint, size: 28)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(debt.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(compact ? 2 : 1)
+                        if compact {
+                            Text(subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Palette.muted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(LibraryRowButtonStyle())
+            .accessibilityHint("Изменить долг")
+            if !compact {
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .frame(width: 116, alignment: .leading)
+            }
+            Text(rub(remaining))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: compact ? nil : 125, alignment: .trailing)
+                .help(remaining == debt.amount ? "Остаток долга" : "Из \(rub(debt.amount))")
+        }
+    }
+
+    private func deleteDebtButton(_ debt: Debt) -> some View {
+        let size: CGFloat = FinanceLayout.isPhone ? 44 : 28
+        return Button(role: .destructive) {
+            debtRemoval = (debt, book.entries.filter { $0.debtID == debt.id })
+        } label: {
+            Image(systemName: "trash")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.muted)
+                .frame(width: size, height: size)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(LibraryRowButtonStyle())
+        .help("Удалить долг")
+        .accessibilityLabel("Удалить долг «\(debt.name)»")
     }
 
     // MARK: Categories

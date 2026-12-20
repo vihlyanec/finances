@@ -362,7 +362,7 @@ struct OperationEditor: View {
         } else {
             height = planned ? 385 : 390
             if kind == .income { height += 39 + distributionHeight }
-            if isDebt { height += 35 }
+            if showsDebtSetup { height += 35 }
             if showsPlanPicker { height += 46 }
         }
         if savingError != nil { height += 22 }
@@ -404,11 +404,13 @@ struct OperationEditor: View {
 
     @ViewBuilder
     private func operationFields(_ evaluation: Evaluation, matches: [PlanOccurrence]) -> some View {
+        let showsCategory = kind == .income || kind == .expense
+        let showsSeparateDateRow = kind == .transfer || showsDebtSetup || showsCategory
         if canChooseKind {
             FinanceSegments(selection: $kind, choices: kindOptions, label: "Вид операции")
         }
 
-        if isDebt {
+        if showsDebtSetup {
             FinanceSegments(selection: $debtDirection, choices: [
                 FinanceOption(.owedToMe, title: "Дал в долг"),
                 FinanceOption(.iOwe, title: "Взял в долг")
@@ -418,11 +420,11 @@ struct OperationEditor: View {
         pair {
             amountField
         } beside: {
-            field(isDebt ? "Имя" : "Название") {
-                TextField(isDebt ? "Имя человека" : suggestedTitle, text: $title)
+            field(needsPersonName ? "Имя" : "Название") {
+                TextField(needsPersonName ? "Имя человека" : suggestedTitle, text: $title)
                     .textFieldStyle(.plain)
                     .compactFinanceField()
-                    .accessibilityLabel(isDebt ? "Имя" : "Название")
+                    .accessibilityLabel(needsPersonName ? "Имя" : "Название")
             }
         }
 
@@ -430,6 +432,7 @@ struct OperationEditor: View {
             field(accountLabel) {
                 accountPicker(accountLabel, selection: $accountID,
                               accounts: store.book.selectableAccounts(including: accountID))
+                    .disabled(kind == .interest)
             }
         } beside: {
             if kind == .transfer {
@@ -437,27 +440,31 @@ struct OperationEditor: View {
                     accountPicker("Куда перевести", selection: $destinationID,
                                   accounts: store.book.selectableAccounts(including: destinationID).filter { $0.id != accountID })
                 }
-            } else if isDebt {
+            } else if showsDebtSetup {
                 field("Дата возврата") { dueDateField }
-            } else {
+            } else if showsCategory {
                 field("Категория") {
                     FinanceSelect(selection: $categoryID, choices: categoryOptions,
                                   placeholder: "Без категории", label: "Категория")
                 }
-            }
-        }
-
-        pair {
-            actualDateField
-        } beside: {
-            if planned {
-                recurrencePicker
             } else {
-                noteField
+                actualDateField
             }
         }
 
-        if planned { noteField }
+        if showsSeparateDateRow {
+            pair {
+                actualDateField
+            } beside: {
+                if planned {
+                    recurrencePicker
+                } else {
+                    noteField
+                }
+            }
+        }
+
+        if planned || !showsSeparateDateRow { noteField }
 
         if !matches.isEmpty {
             field("Связать с планом") {
@@ -521,6 +528,7 @@ struct OperationEditor: View {
         return field(label) {
             FinanceDateField(selection: $date, range: planned ? nil : Date.distantPast...openedAt,
                              quickDates: !planned, label: label)
+                .disabled(kind == .interest)
         }
     }
 
@@ -694,7 +702,7 @@ struct OperationEditor: View {
             }, placeholder: "Выберите цель", label: "Цель")
 
             if let suggestion, let entry = proposedEntry {
-                let previous = unchangedContribution(for: entry)
+                let previous = existingContribution?.amount
                 let amount = previous ?? suggestion.amount
                 if amount > 0 {
                     let percent = previous == nil ? suggestion.percent : Double(amount) * 100 / Double(entry.amount)
@@ -868,8 +876,26 @@ struct OperationEditor: View {
 
     private var isDebt: Bool { kind == .debtIn || kind == .debtOut }
 
+    private var originalOperation: Entry? {
+        if case let .editOperation(entry) = route { return entry }
+        return nil
+    }
+
+    private var isEditingDebtPosting: Bool {
+        originalOperation.map { $0.kind == .debtIn || $0.kind == .debtOut } ?? false
+    }
+
+    private var showsDebtSetup: Bool { isDebt && !isEditingDebtPosting }
+
+    private var needsPersonName: Bool {
+        if let originalOperation, let debt = store.book.debts.first(where: { $0.id == originalOperation.debtID }) {
+            return originalOperation.kind == debt.direction.principalKind
+        }
+        return showsDebtSetup
+    }
+
     private var canChooseKind: Bool {
-        if case .editOperation(let entry) = route, entry.kind == .debtIn || entry.kind == .debtOut {
+        if isEditingDebtPosting || kind == .adjustment || kind == .interest {
             return false
         }
         return !planKindIsLocked
@@ -893,7 +919,11 @@ struct OperationEditor: View {
     }
 
     private var accountLabel: String {
-        if kind == .income || (isDebt && debtDirection == .iOwe) { return "Счёт зачисления" }
+        if kind == .adjustment { return "Счёт" }
+        if kind == .income || kind == .interest || (isEditingDebtPosting && kind == .debtIn)
+            || (showsDebtSetup && debtDirection == .iOwe) {
+            return "Счёт зачисления"
+        }
         return "Счёт списания"
     }
 
@@ -954,6 +984,8 @@ struct OperationEditor: View {
         case .income: return "arrow.down.left"
         case .transfer: return "arrow.left.arrow.right"
         case .debtIn, .debtOut: return "person.2"
+        case .adjustment: return "equal.circle"
+        case .interest: return "percent"
         default: return "arrow.up.right"
         }
     }
@@ -972,6 +1004,9 @@ struct OperationEditor: View {
         switch kind {
         case .income: return "Доход"
         case .transfer: return "Перевод"
+        case .debtIn, .debtOut: return originalOperation?.title ?? "Долг"
+        case .adjustment: return "Сверка"
+        case .interest: return "Проценты"
         default: return "Расход"
         }
     }
@@ -1001,7 +1036,12 @@ struct OperationEditor: View {
     }
 
     private var parsedAmount: Money? {
-        Self.parseMoney(amountText)
+        let input = amountText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == .adjustment, let sign = input.first, sign == "+" || sign == "-" || sign == "−" {
+            guard let amount = Self.parseMoney(String(input.dropFirst())) else { return nil }
+            return sign == "+" ? amount : -amount
+        }
+        return Self.parseMoney(input)
     }
 
     private static func parseMoney(_ text: String) -> Money? {
@@ -1012,15 +1052,16 @@ struct OperationEditor: View {
     }
 
     private var proposedEntry: Entry? {
-        guard let amount = parsedAmount, amount > 0, let accountID, let allocations = parsedAllocations else { return nil }
-        let entryKind = isDebt ? debtDirection.principalKind : kind
+        guard let amount = parsedAmount, let accountID, let allocations = parsedAllocations else { return nil }
+        let entryKind = showsDebtSetup ? debtDirection.principalKind : kind
         let supportsCategory = kind == .income || kind == .expense
         let link = supportsCategory && !planned ? planLink : nil
         return Entry(
             id: id, kind: entryKind, title: normalizedTitle, amount: amount, date: date, accountID: accountID,
             categoryID: supportsCategory ? categoryID : nil, destinationID: kind == .transfer ? destinationID : nil,
             allocations: allocations, planID: link?.planID,
-            debtID: isDebt ? debtID : nil, note: note, planOccurrenceDate: scheduledDate(for: link)
+            debtID: isEditingDebtPosting ? originalOperation?.debtID : (isDebt ? debtID : nil),
+            note: note, planOccurrenceDate: scheduledDate(for: link)
         )
     }
 
@@ -1037,12 +1078,9 @@ struct OperationEditor: View {
         return nil
     }
 
-    private func unchangedContribution(for entry: Entry) -> Money? {
-        guard case let .editOperation(original) = route, let contribution = original.goalContribution,
-              contribution.goalID == goalID, original.accountID == entry.accountID, original.amount == entry.amount,
-              Calendar.current.isDate(original.date, inSameDayAs: entry.date), original.allocations == entry.allocations
-        else { return nil }
-        return contribution.amount
+    private var existingContribution: GoalContribution? {
+        guard let contribution = originalOperation?.goalContribution, contribution.goalID == goalID else { return nil }
+        return contribution
     }
 
     private func validateFields() -> String? {
@@ -1052,8 +1090,13 @@ struct OperationEditor: View {
         if amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "Введите сумму, чтобы увидеть влияние на бюджет."
         }
-        if (parsedAmount ?? 0) <= 0 { return "Введите положительную сумму с точностью до копеек." }
-        if isDebt && cleanTitle.isEmpty { return "Укажите имя." }
+        let amount = parsedAmount ?? 0
+        if kind == .adjustment {
+            if amount == 0 { return "Укажите ненулевую сумму сверки с точностью до копеек." }
+        } else if amount <= 0 {
+            return "Введите положительную сумму с точностью до копеек."
+        }
+        if needsPersonName && cleanTitle.isEmpty { return "Укажите имя." }
         if parsedAllocations == nil { return "Укажите положительные доли. Их сумма не может превышать 100 %." }
         return nil
     }
@@ -1089,7 +1132,7 @@ struct OperationEditor: View {
                 }
                 result.goalAmount = amount
             } else {
-                result.goalAmount = unchangedContribution(for: draft) ?? result.goalSuggestion?.amount
+                result.goalAmount = existingContribution?.amount ?? result.goalSuggestion?.amount
             }
             guard let amount = result.goalAmount, amount > 0 else {
                 result.message = "Сейчас перевод на цель снизит доступные деньги ниже безопасного уровня."
@@ -1122,12 +1165,23 @@ struct OperationEditor: View {
                 accountID: entry.accountID, categoryID: entry.categoryID, allocations: entry.allocations, note: entry.note,
                 recurrence: recurrence
             ))
-        } else if isDebt {
-            ledger.debts.append(Debt(
+        } else if showsDebtSetup {
+            if let originalOperation, !ledger.entries.contains(originalOperation) { throw LedgerError.changedEntry }
+            var updated = ledger
+            updated.debts.append(Debt(
                 id: debtID, name: entry.title, direction: debtDirection, amount: entry.amount, date: entry.date,
                 dueDate: hasDueDate ? dueDate : nil, note: entry.note, accountID: entry.accountID
             ))
-            try ledger.add(entry)
+            try updated.add(entry)
+            ledger = updated
+        } else if let originalOperation {
+            if let goalAmount, let goalID, goalAmount != existingContribution?.amount {
+                result = try ledger.updateEntry(entry, expecting: originalOperation,
+                                                contributingToGoal: (goalID, goalAmount), now: openedAt)
+            } else {
+                if goalAmount != nil { result.goalContribution = existingContribution }
+                result = try ledger.updateEntry(result, expecting: originalOperation, now: openedAt)
+            }
         } else if let goalAmount, let goalID {
             result = try ledger.addIncome(entry, to: goalID, contribution: goalAmount, now: openedAt)
         } else {

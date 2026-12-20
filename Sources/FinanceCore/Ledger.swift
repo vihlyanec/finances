@@ -51,6 +51,24 @@ public struct Ledger: Codable, Sendable, Equatable {
         entries.first { $0.debtID == debt.id && $0.kind == debt.direction.principalKind }
     }
 
+    /// Removes the confirmed loan and its postings together. Balances are derived from the remaining entries.
+    public mutating func deleteDebt(_ debt: Debt, expectingEntries expected: [Entry], calendar: Calendar = .current) throws {
+        guard let index = debts.firstIndex(where: { $0.id == debt.id }), debts[index] == debt else {
+            throw DebtEditError.changed
+        }
+        let linkedEntries = entries.filter { $0.debtID == debt.id }
+        guard Dictionary(grouping: linkedEntries, by: \.id) == Dictionary(grouping: expected, by: \.id) else {
+            throw DebtEditError.changed
+        }
+
+        var updated = self
+        for entry in linkedEntries {
+            try updated.deleteEntry(entry.id, expecting: entry, calendar: calendar)
+        }
+        updated.debts.remove(at: index)
+        self = updated
+    }
+
     /// Saves the loan and optionally records its principal. The repayment account and past repayments are independent.
     public mutating func saveDebt(
         _ debt: Debt, principalAccountID: UUID?, expecting original: Debt? = nil,
@@ -512,7 +530,7 @@ enum DebtEditError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .changed: "Долг или операция займа изменились. Откройте долг заново."
+        case .changed: "Долг или связанные операции изменились. Откройте долг заново."
         case .multiplePrincipals: "У этого долга несколько операций займа. Проверьте записи в разделе «Операции»."
         case .direction: "Направление долга нельзя изменить, пока с ним связаны операции."
         case .date: "Укажите дату займа. Срок возврата должен быть в этот день или позже."
