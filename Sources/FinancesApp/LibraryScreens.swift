@@ -76,8 +76,9 @@ struct LibraryScreen: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if !FinanceLayout.isPhone { operationHeadline }
                         ForEach(groups.keys.sorted(by: >), id: \.self) { date in
-                            operationDay(date)
-                            ForEach(groups[date, default: []]) { entry in
+                            let entries = groups[date, default: []]
+                            operationDay(date, entries: entries)
+                            ForEach(entries) { entry in
                                 operationRow(entry)
                             }
                         }
@@ -249,15 +250,58 @@ struct LibraryScreen: View {
         .frame(height: 27)
     }
 
-    private func operationDay(_ date: Date) -> some View {
+    private func operationDay(_ date: Date, entries: [Entry]) -> some View {
         let currentYear = Calendar.current.isDate(date, equalTo: ledgerToday, toGranularity: .year)
-        return Text(libraryDate(date, format: currentYear ? "EEEE, d MMMM" : "EEEE, d MMMM yyyy").capitalizedFirstLetter)
-            .font(FinanceLayout.isPhone ? .footnote.weight(.semibold) : .system(size: 11, weight: .semibold))
-            .foregroundStyle(Palette.muted)
-            .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 36 : 23, alignment: .leading)
-            .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
-            .background(Palette.raised)
-            .accessibilityAddTraits(.isHeader)
+        let title = libraryDate(date, format: currentYear ? "EEEE, d MMMM" : "EEEE, d MMMM yyyy").capitalizedFirstLetter
+        let totals = OperationTotals(entries).items
+        return ViewThatFits(in: .horizontal) {
+            #if os(macOS)
+            dayLine(title, totals: totals, compact: false)
+            #endif
+            dayLine(title, totals: totals, compact: true)
+            dayLine(libraryDate(date, format: currentYear ? "EEE, d MMM" : "EEE, d MMM yyyy").capitalizedFirstLetter,
+                    totals: totals, compact: true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                ViewThatFits(in: .horizontal) {
+                    dayAmounts(totals, compact: true)
+                    dayAmounts(totals, compact: false, stacked: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .font(FinanceLayout.isPhone ? .footnote.weight(.semibold) : .system(size: 11, weight: .semibold))
+        .foregroundStyle(Palette.muted)
+        .padding(.vertical, FinanceLayout.isPhone ? 8 : 4)
+        .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 36 : 24, alignment: .leading)
+        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
+        .background(Palette.raised)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(([title] + totals.map { "\($0.title) \($0.value)" }).joined(separator: ", "))
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private func dayLine(_ title: String, totals: [OperationTotals.Item], compact: Bool) -> some View {
+        HStack(spacing: 0) {
+            Text(title).fixedSize()
+            Spacer(minLength: 8)
+            dayAmounts(totals, compact: compact).fixedSize()
+        }
+    }
+
+    private func dayAmounts(_ totals: [OperationTotals.Item], compact: Bool, stacked: Bool = false) -> some View {
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
+                             : AnyLayout(HStackLayout(spacing: compact ? 12 : 20))
+        return layout {
+            ForEach(totals, id: \.title) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    if !compact { Text(item.title).fontWeight(.regular) }
+                    Text(compact ? item.compact : item.value)
+                        .monospacedDigit()
+                        .foregroundStyle(item.tint)
+                }
+            }
+        }
     }
 
     private func operationRow(_ entry: Entry) -> some View {
@@ -744,9 +788,8 @@ struct LibraryScreen: View {
         let scheduled = occurrences.filter { $0.isScheduled && !$0.isSkipped }
         let income = scheduled.filter { $0.plan.kind == .income }.reduce(0) { $0 + $1.plan.amount }
         let expense = scheduled.filter { $0.plan.kind == .expense }.reduce(0) { $0 + $1.plan.amount }
-        let actualIncome = entries.filter { $0.kind == .income || $0.kind == .interest }.reduce(0) { $0 + $1.amount }
-        let actualExpense = entries.filter { $0.kind == .expense }.reduce(0) { $0 + $1.amount }
-        return (income, expense, actualIncome, actualExpense)
+        let actual = OperationTotals(entries)
+        return (income, expense, actual.income, actual.expense)
     }
 
     private func planRow(_ occurrence: PlanOccurrence, actual: Money, tint: Color) -> some View {
@@ -1620,6 +1663,50 @@ private struct LibraryValueLine: View {
 
     private var amount: some View {
         Text(value).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(tint)
+    }
+}
+
+struct OperationTotals {
+    private(set) var expense: Money = 0
+    private(set) var income: Money = 0
+    private(set) var transfers: Money = 0
+
+    init(_ entries: [Entry]) {
+        // A transfer and a split income each occupy one journal row, regardless of postings.
+        for entry in entries {
+            switch entry.kind {
+            case .expense: expense += entry.amount
+            case .income, .interest: income += entry.amount
+            case .transfer: transfers += entry.amount
+            case .adjustment, .debtIn, .debtOut: break
+            }
+        }
+    }
+}
+
+private extension OperationTotals {
+    struct Item {
+        let title: String
+        let value: String
+        let compact: String
+        let tint: Color
+    }
+
+    var items: [Item] {
+        var result: [Item] = []
+        if expense > 0 {
+            let value = rub(expense)
+            result.append(Item(title: "Расходы", value: value, compact: "−\(value)", tint: Palette.negative))
+        }
+        if income > 0 {
+            let value = rub(income)
+            result.append(Item(title: "Доходы", value: value, compact: "+\(value)", tint: Palette.positive))
+        }
+        if transfers > 0 {
+            let value = rub(transfers)
+            result.append(Item(title: "Переводы", value: value, compact: "↔ \(value)", tint: Palette.text))
+        }
+        return result
     }
 }
 

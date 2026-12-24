@@ -33,6 +33,28 @@ final class FinanceMobileUITests: XCTestCase {
         XCTAssertEqual(amount.value as? String, "521")
     }
 
+    func testDailyTotalsFollowJournalSearch() {
+        let app = openDemo()
+        app.tabBars.buttons["Операции"].tap()
+        let day = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Расходы' AND label CONTAINS 'Переводы'")).firstMatch
+        XCTAssertTrue(day.waitForExistence(timeout: 5))
+        let digits = day.label.filter(\.isNumber)
+        XCTAssertTrue(digits.hasSuffix("10005000"), day.label)
+        XCTAssertLessThanOrEqual(day.frame.maxX, app.frame.maxX)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Итоги дня"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        let search = app.textFields["Поиск по операциям"]
+        search.tap()
+        search.typeText("кафе")
+        XCTAssertTrue(day.waitForNonExistence(timeout: 5))
+        let filtered = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Расходы'")).firstMatch
+        XCTAssertTrue(filtered.waitForExistence(timeout: 5))
+        XCTAssertTrue(filtered.label.filter(\.isNumber).hasSuffix("1000"), filtered.label)
+    }
+
     func testForecastDayAndNewPlan() {
         let app = openDemo()
         let next = app.buttons["Следующий день"].firstMatch
