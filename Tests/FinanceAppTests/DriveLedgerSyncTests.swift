@@ -62,6 +62,54 @@ private func copyDriveRevisions(from source: URL, to destination: URL) throws {
     #expect(try FileManager.default.contentsOfDirectory(atPath: shared.path).count == 4)
 }
 
+@Test func driveAdoptsPublishedInterestOnlyWhenThePhoneHasNoManualChanges() async throws {
+    let shared = try driveTestDirectory()
+    let sync = DriveLedgerSync()
+    let calendar = Calendar.current
+    let today = calendar.startOfDay(for: .now)
+    let start = try #require(calendar.date(byAdding: .day, value: -4, to: today))
+    let baselineDay = try #require(calendar.date(byAdding: .day, value: -3, to: today))
+    let firstDay = try #require(calendar.date(byAdding: .day, value: -2, to: today))
+    let secondDay = try #require(calendar.date(byAdding: .day, value: -1, to: today))
+    let main = Account(name: "Основной", openingBalance: 365_000, annualRate: 10, accruesDaily: true, interestStart: start)
+    let reserve = Account(name: "Резерв", openingBalance: 730_000, annualRate: 5, accruesDaily: true, interestStart: start)
+    var base = Ledger()
+    base.accounts = [main, reserve]
+    base.accrueInterest(through: baselineDay, calendar: calendar)
+    let original = try #require(try await sync.synchronize(in: shared, local: base, hasLocalData: true, baseline: nil))
+
+    var mac = base
+    try mac.add(Entry(kind: .income, title: "Выплата", amount: 365_000, date: baselineDay, accountID: main.id))
+    mac.accrueInterest(through: secondDay, calendar: calendar)
+    let published = try #require(try await sync.synchronize(in: shared, local: mac, hasLocalData: true, baseline: original))
+    #expect(published.ledger == mac)
+    let revisions = try FileManager.default.contentsOfDirectory(atPath: shared.path).sorted()
+    #expect(revisions.count == 2)
+
+    // The phone ran once per day, while the Mac processed both days for each account at once.
+    var phone = base
+    phone.accrueInterest(through: firstDay, calendar: calendar)
+    phone.accrueInterest(through: secondDay, calendar: calendar)
+    let macInterest = mac.entries.filter { $0.kind == .interest && $0.date > baselineDay }
+    let phoneInterest = phone.entries.filter { $0.kind == .interest && $0.date > baselineDay }
+    #expect(phoneInterest.count == 4)
+    #expect(Set(phoneInterest.map(\.id)) == Set(macInterest.map(\.id)))
+    #expect(phoneInterest.map(\.id) != macInterest.map(\.id))
+    #expect(phoneInterest.first?.amount != macInterest.first?.amount)
+
+    let received = try #require(try await sync.synchronize(in: shared, local: phone, hasLocalData: true, baseline: original))
+    #expect(received == published)
+    let repeated = try await sync.synchronize(in: shared, local: received.ledger, hasLocalData: true, baseline: received)
+    #expect(repeated == published)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: shared.path).sorted() == revisions)
+
+    try phone.add(Entry(kind: .expense, title: "Покупка", amount: 1_000, date: secondDay, accountID: reserve.id))
+    await #expect(throws: LedgerSyncConflict.overlappingChange(section: "Операции")) {
+        try await sync.synchronize(in: shared, local: phone, hasLocalData: true, baseline: original)
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: shared.path).sorted() == revisions)
+}
+
 @Test func driveRecoversDeletionMetadataOmittedByAnOlderClient() async throws {
     let shared = try driveTestDirectory()
     let sync = DriveLedgerSync()

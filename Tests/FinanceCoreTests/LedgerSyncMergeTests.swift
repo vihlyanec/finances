@@ -327,3 +327,39 @@ private let syncDate = Date(timeIntervalSince1970: 1_767_268_800)
         try Ledger.reconcilingSync(local: local, remote: remote, baseline: base)
     }
 }
+
+@Test func replacingStaleInterestRequiresAnExactReplayAndCompleteCoverage() throws {
+    let calendar = Calendar.current
+    let end = calendar.startOfDay(for: syncDate)
+    let start = try #require(calendar.date(byAdding: .day, value: -2, to: end))
+    let account = Account(name: "Резерв", openingBalance: 365_000, annualRate: 10,
+                          accruesDaily: true, interestStart: start)
+    var base = Ledger()
+    base.accounts = [account]
+    var stale = base
+    stale.accrueInterest(through: end, calendar: calendar)
+    var current = base
+    try current.add(Entry(kind: .income, title: "Пополнение", amount: 365_000,
+                          date: start, accountID: account.id))
+    current.accrueInterest(through: end, calendar: calendar)
+    #expect(stale.entries.count == 2)
+    #expect(try Ledger.reconcilingSync(local: current, remote: stale, baseline: base) == current)
+    #expect(try Ledger.reconcilingSync(local: stale, remote: current, baseline: base) == current)
+
+    var manual = stale
+    manual.entries[0].amount += 1
+    var settings = stale
+    settings.accountSidebarSettings = AccountSidebarSettings(hiddenAccountIDs: [account.id])
+    var missingDay = current
+    missingDay.entries.removeLast()
+    var changedIdentity = current
+    changedIdentity.entries[1].id = UUID()
+    var noNewPostings = stale
+    noNewPostings.entries[0].amount += 1
+    for (left, right) in [(manual, current), (settings, current), (stale, missingDay),
+                          (stale, changedIdentity), (stale, noNewPostings)] {
+        #expect(throws: LedgerSyncConflict.overlappingChange(section: "Операции")) {
+            try Ledger.reconcilingSync(local: left, remote: right, baseline: base)
+        }
+    }
+}

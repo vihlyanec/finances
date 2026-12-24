@@ -5,7 +5,14 @@ struct AccountSidebarSettingsView: View {
     @ObservedObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State private var draft: AccountSidebarSettings
+    #if os(iOS)
+    @State private var groupDraft = SidebarAccountGroup(name: "")
+    @State private var isEditingGroup = false
+    @State private var groupError: String?
+    @State private var confirmGroupRemoval = false
+    #else
     @State private var editingGroupID: UUID?
+    #endif
     @State private var saveError: String?
     @FocusState private var groupNameFocused: Bool
     private let openedInDemo: Bool
@@ -19,6 +26,15 @@ struct AccountSidebarSettingsView: View {
     }
 
     var body: some View {
+        content
+            .onChange(of: store.isDemo) { _, _ in dismiss() }
+            .onChange(of: draft) { _, _ in saveError = nil }
+    }
+
+    private var content: some View {
+        #if os(iOS)
+        phoneSettings
+        #else
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Glyph("slider.horizontal.3", size: 30)
@@ -32,22 +48,14 @@ struct AccountSidebarSettingsView: View {
 
             Divider().overlay(Palette.line)
 
-            if FinanceLayout.isPhone {
-                if editingGroupID == nil {
-                    accountColumn.frame(maxHeight: 208)
-                    Divider().overlay(Palette.line)
-                }
-                groupColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack(spacing: 0) {
-                    accountColumn
-                        .frame(width: 218)
-                    Divider().overlay(Palette.line)
-                    groupColumn
-                        .frame(maxWidth: .infinity)
-                }
-                .frame(height: 310)
+            HStack(spacing: 0) {
+                accountColumn
+                    .frame(width: 218)
+                Divider().overlay(Palette.line)
+                groupColumn
+                    .frame(maxWidth: .infinity)
             }
+            .frame(height: 310)
 
             Divider().overlay(Palette.line)
 
@@ -71,13 +79,174 @@ struct AccountSidebarSettingsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
         }
-        .financeSheetFrame(width: 555, height: FinanceLayout.isPhone ? 555 : nil)
+        .financeSheetFrame(width: 555)
         .background(Palette.surface)
         .foregroundStyle(Palette.text)
-        .onChange(of: store.isDemo) { _, _ in dismiss() }
-        .onChange(of: draft) { _, _ in saveError = nil }
+        #endif
     }
 
+    #if os(iOS)
+    private var phoneSettings: some View {
+        let accounts = store.book.activeAccounts
+        let balances = store.book.balances(through: store.today)
+        return PhoneEditorForm(title: "Панель счетов", submitTitle: "Сохранить", issue: $saveError, submit: save) {
+            FinanceCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Отдельные счета").font(.headline).accessibilityAddTraits(.isHeader)
+                    if accounts.isEmpty {
+                        Text("Нет активных счетов").foregroundStyle(Palette.muted)
+                    }
+                    ForEach(accounts) { account in
+                        phoneToggle(account, selection: visible(account.id))
+                            .accessibilityLabel("Показывать счёт «\(account.name)»")
+                    }
+                }
+            }
+            FinanceCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Группы").font(.headline).accessibilityAddTraits(.isHeader)
+                    if draft.groups.isEmpty {
+                        Text("Группа показывает общий остаток по выбранным счетам.")
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(draft.groups) { group in
+                        Button { editGroup(group) } label: {
+                            HStack(spacing: 12) {
+                                Glyph("rectangle.stack", size: 40)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(groupTitle(group))
+                                        .font(.body.weight(.medium))
+                                    Text(rub(group.balance(in: balances)))
+                                        .font(.subheadline)
+                                        .monospacedDigit()
+                                        .foregroundStyle(Palette.muted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: "pencil").foregroundStyle(Palette.muted)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: 52)
+                            .multilineTextAlignment(.leading)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(RowHighlightStyle())
+                        .accessibilityHint("Изменить группу")
+                    }
+                    Button { editGroup(SidebarAccountGroup(name: "")) } label: {
+                        Label("Добавить группу", systemImage: "plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(FinanceButtonStyle())
+                    .disabled(accounts.isEmpty)
+                }
+            }
+        }
+        .sheet(isPresented: $isEditingGroup) { phoneGroupEditor }
+    }
+
+    private func editGroup(_ group: SidebarAccountGroup) {
+        groupDraft = group
+        groupError = nil
+        isEditingGroup = true
+    }
+
+    private var phoneGroupEditor: some View {
+        let isNew = !draft.groups.contains { $0.id == groupDraft.id }
+        let balance = groupDraft.balance(in: store.book.balances(through: store.today))
+        return PhoneEditorForm(title: isNew ? "Новая группа" : "Изменить группу",
+                               submitTitle: "Готово", issue: $groupError, submit: applyGroup) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Название группы").font(.headline)
+                TextField("Например, Карты", text: $groupDraft.name)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .financeField()
+                    .contentShape(.rect)
+                    .onTapGesture { groupNameFocused = true }
+                    .focused($groupNameFocused)
+                    .submitLabel(.done)
+                    .onSubmit { groupNameFocused = false }
+                    .accessibilityLabel("Название группы")
+            }
+            FinanceCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Счета группы").font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach(store.book.activeAccounts) { account in
+                        phoneToggle(account, selection: membership(account.id, in: $groupDraft))
+                    }
+                    Divider()
+                    LabeledContent("Общий остаток") {
+                        Text(rub(balance))
+                            .monospacedDigit()
+                            .foregroundStyle(balance < 0 ? Palette.negative : Palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.body.weight(.medium))
+                }
+            }
+            if !isNew {
+                Button(role: .destructive) { confirmGroupRemoval = true } label: {
+                    Label("Удалить группу", systemImage: "trash")
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.negative)
+                .alert("Удалить группу «\(groupTitle(groupDraft))»?", isPresented: $confirmGroupRemoval) {
+                    Button("Удалить группу", role: .destructive) {
+                        draft.groups.removeAll { $0.id == groupDraft.id }
+                        isEditingGroup = false
+                    }
+                    Button("Отмена", role: .cancel) {}
+                } message: {
+                    Text("Все счета и операции сохранятся.")
+                }
+            }
+        }
+    }
+
+    private func applyGroup() {
+        groupDraft.name = groupDraft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !groupDraft.name.isEmpty else {
+            groupError = "Укажите название группы."
+            return
+        }
+        guard !groupDraft.accountIDs.isDisjoint(with: store.book.activeAccounts.map(\.id)) else {
+            groupError = "Выберите хотя бы один счёт."
+            return
+        }
+        if let index = draft.groups.firstIndex(where: { $0.id == groupDraft.id }) {
+            draft.groups[index] = groupDraft
+        } else {
+            draft.groups.append(groupDraft)
+        }
+        isEditingGroup = false
+    }
+
+    private func phoneToggle(_ account: Account, selection: Binding<Bool>) -> some View {
+        Button { selection.wrappedValue.toggle() } label: {
+            HStack(spacing: 12) {
+                Glyph(account.icon, tint: Palette.color(account.color), size: 40)
+                Text(account.name)
+                    .font(.body)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: selection.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(selection.wrappedValue ? Palette.accent : Palette.faint)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 48)
+            .contentShape(.rect)
+        }
+        .buttonStyle(RowHighlightStyle())
+        .accessibilityRepresentation {
+            Toggle(account.name, isOn: selection)
+        }
+    }
+    #else
     private var accountColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Отдельные счета")
@@ -257,6 +426,8 @@ struct AccountSidebarSettingsView: View {
             .layoutPriority(1)
     }
 
+    #endif
+
     private func visible(_ id: UUID) -> Binding<Bool> {
         Binding {
             !draft.hiddenAccountIDs.contains(id)
@@ -281,6 +452,7 @@ struct AccountSidebarSettingsView: View {
         }
     }
 
+    #if os(macOS)
     private func editable(_ group: SidebarAccountGroup) -> Binding<SidebarAccountGroup> {
         Binding {
             draft.groups.first { $0.id == group.id } ?? group
@@ -290,6 +462,8 @@ struct AccountSidebarSettingsView: View {
             }
         }
     }
+
+    #endif
 
     private func groupTitle(_ group: SidebarAccountGroup) -> String {
         let name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -309,15 +483,18 @@ struct AccountSidebarSettingsView: View {
         return nil
     }
 
+    #if os(macOS)
     private func addGroup() {
         let group = SidebarAccountGroup(name: "")
         draft.groups.append(group)
         editingGroupID = group.id
     }
 
+    #endif
+
     private func save() {
         guard store.isDemo == openedInDemo else { dismiss(); return }
-        guard validationMessage == nil else { return }
+        if let validationMessage { saveError = validationMessage; return }
         do {
             try store.commitChanges { book in
                 let settings = draft.normalized(for: book.accounts)

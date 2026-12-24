@@ -10,6 +10,7 @@ struct MobileFinanceWindow: View {
     @State private var tab = MobileTab.overview
     @State private var morePath: [FinancePage] = []
     @State private var sheet: MobileSheet?
+    @State private var showBalances = false
     @Environment(\.scenePhase) private var scenePhase
 
     private enum MobileTab: Hashable {
@@ -52,18 +53,13 @@ struct MobileFinanceWindow: View {
         }
         .preferredColorScheme(savedAppearance?.colorScheme)
         .tint(Palette.accent)
-        .foregroundStyle(Palette.text)
         .sheet(item: $sheet) { route in
             switch route {
             case .operation(let editor):
                 OperationEditor(route: editor, store: store)
             case .quickEntry:
-                ScrollView {
-                    QuickEntryView(store: store) { sheet = nil }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .background(Palette.canvas)
-                .presentationDragIndicator(.visible)
+                QuickEntryView(store: store) { sheet = nil }
+                    .presentationDragIndicator(.visible)
             case .sidebarAccounts:
                 AccountSidebarSettingsView(store: store)
             case .iCloud:
@@ -115,7 +111,7 @@ struct MobileFinanceWindow: View {
                 FinanceAdvisorView(advisor: advisor, connection: advisor.connection, store: store)
             } else {
                 ScrollView {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 16) {
                         if store.isDemo { demoBanner }
                         switch page {
                         case .overview:
@@ -132,41 +128,53 @@ struct MobileFinanceWindow: View {
                                 .id(page)
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: 680)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
             }
         }
         .background(Palette.canvas)
         .navigationTitle(page.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItem(placement: [.overview, .operations, .accounts, .plan].contains(page)
+                        ? .topBarLeading : .topBarTrailing) {
                 Button {
                     sheet = .quickEntry
                 } label: {
                     Image(systemName: "bolt")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .accessibilityLabel("Быстрая операция")
                 .keyboardShortcut(.space, modifiers: [.control, .shift])
-
-                Button {
-                    sheet = .operation(.new())
-                } label: {
-                    Image(systemName: "plus")
+            }
+            if page != .plan {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        sheet = .operation(.new())
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 20, weight: .medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .accessibilityLabel("Добавить операцию")
+                    .keyboardShortcut("n")
                 }
-                .accessibilityLabel("Добавить операцию")
-                .keyboardShortcut("n")
             }
         }
     }
 
     private var more: some View {
         List {
-            Section("Рабочее пространство") {
+            Section("Анализ") {
                 NavigationLink(value: FinancePage.analytics) { pageLabel(.analytics) }
                 NavigationLink(value: FinancePage.advisor) { pageLabel(.advisor) }
             }
@@ -178,21 +186,28 @@ struct MobileFinanceWindow: View {
             Section("Настройки") {
                 Button { sheet = .iCloud } label: {
                     Label("Синхронизация iCloud Drive", systemImage: "icloud")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(.rect)
                 }
                 ReminderSettingsButton(reminders: reminders, showsLabel: true)
-                Picker("Оформление", selection: $savedAppearance) {
+                Picker(selection: $savedAppearance) {
                     Text("Системное").tag(FinanceAppearance?.none)
                     Text("Светлое").tag(Optional(FinanceAppearance.white))
                     Text("Тёмное").tag(Optional(FinanceAppearance.black))
+                } label: {
+                    Label("Оформление", systemImage: "circle.lefthalf.filled")
                 }
                 Button {
                     store.setDemo(!store.isDemo)
                     open(.overview)
                 } label: {
                     Label(store.isDemo ? "К моим финансам" : "Посмотреть пример", systemImage: "eye")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(.rect)
                 }
             }
         }
+        .environment(\.defaultMinListRowHeight, 52)
         .scrollContentBackground(.hidden)
         .background(Palette.canvas)
         .navigationTitle("Ещё")
@@ -207,14 +222,16 @@ struct MobileFinanceWindow: View {
     }
 
     private var demoBanner: some View {
-        FinanceCard(padding: 10) {
-            HStack(spacing: 8) {
-                Label("Пример", systemImage: "eye")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer(minLength: 5)
-                Button("К моим финансам") { store.setDemo(false) }
-                    .buttonStyle(FinanceButtonStyle())
+        Button { store.setDemo(false) } label: {
+            HStack(spacing: 12) {
+                Label("Пример", systemImage: "eye").foregroundStyle(Palette.muted)
+                Spacer(minLength: 0)
+                Text("К моим финансам")
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
             }
+            .font(.subheadline.weight(.medium))
+            .frame(minHeight: 44)
+            .contentShape(.rect)
         }
     }
 
@@ -225,54 +242,55 @@ struct MobileFinanceWindow: View {
         let shown = settings.visibleAccounts(in: active)
         let balances = book.balances(through: store.today)
         return FinanceCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Остатки по счетам")
-                        .font(.system(size: 13, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Button {
+                        showBalances.toggle()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("Остатки по счетам")
+                                .font(.headline)
+                                .foregroundStyle(Palette.text)
+                            Image(systemName: showBalances ? "chevron.up" : "chevron.down")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Palette.accent)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(RowHighlightStyle())
+                    .accessibilityValue(showBalances ? "Развёрнуто" : "Свёрнуто")
                     Button { sheet = .sidebarAccounts } label: {
-                        Image(systemName: "gearshape").frame(width: 34, height: 34)
+                        Image(systemName: "gearshape")
+                            .font(.title3)
+                            .foregroundStyle(Palette.accent)
+                            .frame(width: 44, height: 44)
                     }
                     .buttonStyle(RowHighlightStyle())
                     .accessibilityLabel("Настроить блок счетов")
                 }
-                if settings.groups.isEmpty && shown.isEmpty {
-                    Text("Нет отображаемых счетов")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.muted)
-                }
-                ForEach(settings.groups) { group in
-                    balanceRow(group.name, icon: "square.stack", tint: Palette.accent,
-                               balance: group.balance(in: balances))
-                }
-                ForEach(shown) { account in
-                    balanceRow(account.name, icon: account.icon, tint: Palette.color(account.color),
-                               balance: balances[account.id, default: 0])
+                if showBalances {
+                    if settings.groups.isEmpty && shown.isEmpty {
+                        Text("Нет отображаемых счетов")
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.muted)
+                    }
+                    ForEach(settings.groups) { group in
+                        balanceRow(group.name, icon: "square.stack", tint: Palette.accent,
+                                   balance: group.balance(in: balances))
+                    }
+                    ForEach(shown) { account in
+                        balanceRow(account.name, icon: account.icon, tint: Palette.color(account.color),
+                                   balance: balances[account.id, default: 0])
+                    }
                 }
             }
         }
     }
 
     private func balanceRow(_ title: String, icon: String, tint: Color, balance: Money) -> some View {
-        HStack(spacing: 8) {
-            FinanceIcon(icon)
-                .foregroundStyle(tint)
-                .frame(width: 19)
-                .accessibilityHidden(true)
-            Text(title)
-                .lineLimit(2)
-            Spacer(minLength: 5)
-            Text(rub(balance))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                .layoutPriority(1)
-                .foregroundStyle(balance < 0 ? Palette.negative : Palette.text)
-        }
-        .font(.system(size: 12, weight: .medium))
-        .padding(.vertical, 3)
-        .accessibilityElement(children: .combine)
+        MobileAmountRow(icon: icon, tint: tint, title: title, amount: rub(balance),
+                        amountColor: balance < 0 ? Palette.negative : Palette.text)
     }
 
     private func open(_ page: FinancePage) {

@@ -98,12 +98,20 @@ public extension Ledger {
         merged.plans = try mergeRecords(baseline.plans, local.plans, remote.plans,
                                         section: "План-факт", key: \.id, resolve: mergePlan)
         let removedPlans = Set(baseline.plans.map(\.id)).subtracting(merged.plans.map(\.id))
-        merged.entries = try mergeRecords(
-            baseline.entriesWithoutPlanLinks(to: removedPlans),
-            local.entriesWithoutPlanLinks(to: removedPlans),
-            remote.entriesWithoutPlanLinks(to: removedPlans),
-            section: "Операции", key: LedgerEntrySyncKey.init, resolve: mergeEntry
-        )
+        do {
+            merged.entries = try mergeRecords(
+                baseline.entriesWithoutPlanLinks(to: removedPlans),
+                local.entriesWithoutPlanLinks(to: removedPlans),
+                remote.entriesWithoutPlanLinks(to: removedPlans),
+                section: "Операции", key: LedgerEntrySyncKey.init, resolve: mergeEntry
+            )
+        } catch LedgerSyncConflict.overlappingChange {
+            // An offline device can accrue interest on stale balances before seeing new postings.
+            // Only a fully reproducible, already covered accrual may yield to the other book.
+            if local.onlyAccruedInterest(since: baseline, coveredBy: remote) { return remote }
+            if remote.onlyAccruedInterest(since: baseline, coveredBy: local) { return local }
+            throw LedgerSyncConflict.overlappingChange(section: "Операции")
+        }
         merged.goals = try mergeRecords(baseline.goals, local.goals, remote.goals,
                                         section: "Цели", key: \.id)
         merged.debts = try mergeRecords(baseline.debts, local.debts, remote.debts,
@@ -303,6 +311,34 @@ private func mergeSidebarSettings(
 }
 
 private extension Ledger {
+    func onlyAccruedInterest(since base: Ledger, coveredBy other: Ledger) -> Bool {
+        let additions = entries.dropFirst(base.entries.count)
+        guard entries.starts(with: base.entries), additions.allSatisfy({ $0.kind == .interest }),
+              let through = additions.map(\.date).max(),
+              other.entries.filter({ $0.kind != .interest }) != base.entries.filter({ $0.kind != .interest })
+        else { return false }
+
+        // One long catch-up groups new entries by account, daily launches group them by day.
+        // Compare every field, ignoring just the ordering of the new, generated entries.
+        var replay = base
+        replay.accrueInterest(through: through)
+        let generated = replay.entries.dropFirst(base.entries.count)
+        guard Dictionary(grouping: additions, by: \.id) == Dictionary(grouping: generated, by: \.id) else {
+            return false
+        }
+        replay.entries = entries
+        guard replay == self else { return false }
+
+        let postings = Dictionary(grouping: other.entries, by: \.id)
+        for entry in additions {
+            guard let matches = postings[entry.id], matches.count == 1, var posted = matches.first,
+                  posted.amount > 0 else { return false }
+            posted.amount = entry.amount
+            guard posted == entry else { return false }
+        }
+        return true
+    }
+
     func normalizingForSync(entryDeletions: Set<UUID>) -> Ledger {
         var ledger = retainingEntryDeletions(entryDeletions)
         // Align old and new representations before comparing changes to goals and accounts.

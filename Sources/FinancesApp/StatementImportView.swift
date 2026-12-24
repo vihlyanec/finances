@@ -34,15 +34,21 @@ struct StatementImportView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            heading
-            Divider().overlay(Palette.line)
-            accountControls
-            transactionList
-            Divider().overlay(Palette.line)
-            footer
+        Group {
+            #if os(iOS)
+            mobileReview
+            #else
+            VStack(spacing: 0) {
+                heading
+                Divider().overlay(Palette.line)
+                accountControls
+                transactionList
+                Divider().overlay(Palette.line)
+                footer
+            }
+            .financeSheetFrame(width: 756, height: 562)
+            #endif
         }
-        .financeSheetFrame(width: 756, height: 562)
         .foregroundStyle(Palette.text)
         .tint(Palette.accent)
         .background(Palette.surface)
@@ -63,14 +69,145 @@ struct StatementImportView: View {
         .onChange(of: store.isDemo) { _, isDemo in
             if isDemo { dismiss() }
         }
-        .confirmationDialog("Удалить черновик выписки?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+        .financeConfirmation("Удалить черновик выписки?", isPresented: $confirmDiscard) {
             Button("Удалить черновик", role: .destructive) {
                 onDiscard()
                 dismiss()
             }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Операции из черновика не попадут в книгу.")
         }
     }
 
+    #if os(iOS)
+    private var mobileReview: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Label(review.fileName, systemImage: "doc.text")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.muted)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    accountControls
+                    HStack(spacing: 8) {
+                        Text("Выбрано \(selectedIndexes.count) из \(review.rows.count)")
+                            .font(.headline.monospacedDigit())
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 0)
+                        Menu {
+                            Button("Выбрать обычные") {
+                                selectedIndexes.formUnion(defaultIndexes)
+                                issue = nil
+                            }
+                            .disabled(!canEdit || defaultIndexes.isSubset(of: selectedIndexes))
+                            Button("Снять выбор") {
+                                selectedIndexes.removeAll()
+                                issue = nil
+                            }
+                            .disabled(selectedIndexes.isEmpty)
+                        } label: {
+                            Image(systemName: "checklist")
+                                .font(.title3)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(.rect)
+                        }
+                        .accessibilityLabel("Выбор операций")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                LazyVStack(spacing: 0) {
+                    ForEach(review.rows) { row in
+                        Divider()
+                        mobileTransaction(row)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button(action: save) {
+                    Text(selectedIndexes.isEmpty ? "Добавить операции" : "Добавить (\(selectedIndexes.count))")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(FinanceButtonStyle(primary: true))
+                .disabled(!canEdit || selectedIndexes.isEmpty)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+            .navigationTitle("Проверка выписки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть", systemImage: "xmark") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Удалить черновик", systemImage: "trash", role: .destructive) { confirmDiscard = true }
+                }
+            }
+            .alert("Проверь выписку", isPresented: Binding(
+                get: { issue != nil }, set: { if !$0 { issue = nil } }
+            )) {
+                Button("Закрыть", role: .cancel) { issue = nil }
+            } message: {
+                Text(issue ?? "")
+            }
+        }
+    }
+
+    private func mobileTransaction(_ row: StatementTransaction) -> some View {
+        let isIncome = row.kind == .income
+        let flags = rowFlags(row)
+        return VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: selectedBinding(row.sourceIndex)) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(row.title)
+                        .font(.body.weight(.medium))
+                    let amount = Text((isIncome ? "+" : "−") + rub(row.amount))
+                        .font(.body.monospacedDigit())
+                        .foregroundStyle(isIncome ? Palette.positive : Palette.text)
+                    let date = Text(row.date.formatted(.dateTime.day().month(.abbreviated).year().locale(locale)))
+                        .font(.subheadline).foregroundStyle(Palette.muted)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            amount.fixedSize()
+                            Spacer(minLength: 0)
+                            date.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 4) { amount; date }
+                    }
+                    if !flags.isEmpty {
+                        Text(flags)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.amber)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .financeCheckbox()
+            .disabled(!canEdit || matches.exact.contains(row.sourceIndex) || !isRecordable(row))
+            if selectedIndexes.contains(row.sourceIndex) { categoryPicker(for: row) }
+            if let excerpt = row.sourceExcerpt {
+                DisclosureGroup {
+                    Text(excerpt)
+                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Text("Строка выписки")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                }
+                .foregroundStyle(Palette.muted)
+            }
+        }
+        .padding(.vertical, 12)
+    }
+    #else
     private var heading: some View {
         HStack(spacing: 10) {
             Glyph("doc.text", size: 33)
@@ -90,12 +227,13 @@ struct StatementImportView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
     }
+    #endif
 
     private var accountControls: some View {
         VStack(alignment: .leading, spacing: 10) {
             FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
                 Text("Счёт выписки")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12, weight: .semibold))
                 FinanceSelect(
                     selection: $accountID,
                     choices: store.book.activeAccounts.map { FinanceOption(
@@ -109,29 +247,32 @@ struct StatementImportView: View {
                 if !FinanceLayout.isPhone { Spacer() }
                 if review.rejectedCount > 0 {
                     Label("Не прошли проверку: \(review.rejectedCount)", systemImage: "exclamationmark.triangle")
-                        .font(.system(size: 11))
+                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                         .foregroundStyle(Palette.amber)
                 }
             }
 
             if store.book.activeAccounts.isEmpty {
                 Text("Добавь счёт в разделе «Счета», затем вернись к черновику.")
-                    .font(.system(size: 12))
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 12))
                     .foregroundStyle(Palette.muted)
             } else if accountID == nil {
                 Text("Выбери счёт, чтобы отметить операции, которые уже есть в учёте.")
-                    .font(.system(size: 12))
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 12))
                     .foregroundStyle(Palette.muted)
             } else {
                 Text("Перед записью сверь выбранные строки и суммы с выпиской.")
-                    .font(.system(size: 12))
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 12))
                     .foregroundStyle(Palette.muted)
             }
         }
+        #if os(macOS)
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+        #endif
     }
 
+    #if os(macOS)
     private var transactionList: some View {
         VStack(spacing: 0) {
             FinanceLayout.rowOnDesktop(spacing: 7, alignment: .center) {
@@ -196,28 +337,12 @@ struct StatementImportView: View {
             .foregroundStyle(isIncome ? Palette.positive : Palette.text)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-        return Group {
-            if FinanceLayout.isPhone {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 9) {
-                        selection
-                        transactionDetails(row)
-                        VStack(alignment: .trailing, spacing: 4) {
-                            amount
-                            date
-                        }
-                    }
-                    if selected { categoryPicker(for: row) }
-                }
-            } else {
-                HStack(spacing: 9) {
-                    selection
-                    date.frame(width: 76, alignment: .leading)
-                    transactionDetails(row)
-                    if selected { categoryPicker(for: row) }
-                    amount.frame(width: 108, alignment: .trailing)
-                }
-            }
+        return HStack(spacing: 9) {
+            selection
+            date.frame(width: 76, alignment: .leading)
+            transactionDetails(row)
+            if selected { categoryPicker(for: row) }
+            amount.frame(width: 108, alignment: .trailing)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
@@ -252,6 +377,8 @@ struct StatementImportView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    #endif
+
     private func categoryPicker(for row: StatementTransaction) -> some View {
         FinanceSelect(
             selection: Binding(
@@ -267,6 +394,7 @@ struct StatementImportView: View {
         .frame(width: FinanceLayout.isPhone ? nil : 130)
     }
 
+    #if os(macOS)
     private var footer: some View {
         VStack(alignment: .leading, spacing: 9) {
             if let issue {
@@ -293,6 +421,7 @@ struct StatementImportView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 11)
     }
+    #endif
 
     private var canEdit: Bool {
         !store.isDemo && store.isBookAvailable

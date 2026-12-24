@@ -8,6 +8,9 @@ struct LibraryScreen: View {
 
     @State private var activeSheet: LibrarySheet?
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var selectedAccount: UUID?
     @State private var filter = OperationFilter.all
     @State private var expandedEntries: Set<UUID> = []
@@ -31,6 +34,20 @@ struct LibraryScreen: View {
         .sheet(item: $activeSheet) { sheet in
             LibraryForm(sheet: sheet, store: store)
         }
+        .onChange(of: store.isDemo) { _, _ in
+            guard FinanceLayout.isPhone else { return }
+            activeSheet = nil
+            selectedAccount = nil
+            filter = .all
+            expandedEntries = []
+            search = ""
+            isReorderingAccounts = false
+            accountRemoval = nil
+            debtRemoval = nil
+        }
+        .onChange(of: book.accounts.map(\.id)) { _, ids in
+            if let selectedAccount, !ids.contains(selectedAccount) { self.selectedAccount = nil }
+        }
     }
 
     private var book: Ledger { store.book }
@@ -41,47 +58,8 @@ struct LibraryScreen: View {
     private var operations: some View {
         let groups = Dictionary(grouping: visibleEntries) { Calendar.current.startOfDay(for: $0.date) }
         let skipped = visibleSkippedPlans
-        return VStack(alignment: .leading, spacing: 10) {
-            FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Palette.muted)
-                    TextField("Поиск по операциям", text: $search)
-                        .textFieldStyle(.plain)
-                        .accessibilityLabel("Поиск по операциям")
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Очистить поиск")
-                    }
-                }
-                .compactFinanceField()
-                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : 250)
-
-                FinanceSelect(
-                    selection: $selectedAccount,
-                    choices: [FinanceOption(nil as UUID?, title: "Все счета")] + book.accounts.map {
-                        FinanceOption(Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color))
-                    },
-                    placeholder: "Все счета",
-                    label: "Счёт"
-                )
-                .frame(width: FinanceLayout.isPhone ? nil : 174)
-                if !FinanceLayout.isPhone { Spacer(minLength: 0) }
-                if let selectedAccount, book.activeAccounts.contains(where: { $0.id == selectedAccount }) {
-                    LibraryAction("Операция по счёту", symbol: "plus") {
-                        openEditor(.new(kind: .expense, accountID: selectedAccount))
-                    }
-                }
-            }
-
-            FinanceSegments(
-                selection: $filter,
-                choices: OperationFilter.allCases.map { FinanceOption($0, title: $0.title) },
-                label: "Вид операции"
-            )
-            .fixedSize(horizontal: !FinanceLayout.isPhone, vertical: false)
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 10) {
+            operationFilters
 
             if !skipped.isEmpty { skippedPlans(skipped) }
 
@@ -109,15 +87,91 @@ struct LibraryScreen: View {
         }
     }
 
+    private var operationFilters: some View {
+        let accounts = FinanceSelect(
+            selection: $selectedAccount,
+            choices: [FinanceOption(nil as UUID?, title: "Все счета")] + book.accounts.map {
+                FinanceOption(Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color))
+            },
+            placeholder: "Все счета",
+            label: "Счёт"
+        )
+        let choices = OperationFilter.allCases.map {
+            FinanceOption($0, title: FinanceLayout.isPhone && $0 == .all ? "Все виды" : $0.title)
+        }
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 10) {
+            #if os(iOS)
+            operationSearch
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                accounts
+                FinanceSelect(selection: $filter, choices: choices, placeholder: "Все виды", label: "Вид операции")
+            }
+            addForSelectedAccount
+            #else
+            HStack(spacing: 8) {
+                operationSearch.frame(maxWidth: 250)
+                accounts.frame(width: 174)
+                Spacer(minLength: 0)
+                addForSelectedAccount
+            }
+            FinanceSegments(selection: $filter, choices: choices, label: "Вид операции")
+                .fixedSize(horizontal: true, vertical: false)
+            #endif
+        }
+    }
+
+    private var operationSearch: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Palette.muted)
+                .accessibilityHidden(true)
+            TextField("Поиск по операциям", text: $search,
+                      prompt: Text("Поиск по операциям").foregroundStyle(Palette.faint))
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .accessibilityLabel("Поиск по операциям")
+                #if os(iOS)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+                .frame(minHeight: 44)
+                #endif
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.muted)
+                        .frame(width: FinanceLayout.isPhone ? 44 : nil, height: FinanceLayout.isPhone ? 44 : nil)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Очистить поиск")
+            }
+        }
+        .compactFinanceField()
+        #if os(iOS)
+        .onTapGesture { searchFocused = true }
+        #endif
+    }
+
+    @ViewBuilder private var addForSelectedAccount: some View {
+        if let selectedAccount, book.activeAccounts.contains(where: { $0.id == selectedAccount }) {
+            LibraryAction("Операция по счёту", symbol: "plus") {
+                openEditor(.new(kind: .expense, accountID: selectedAccount))
+            }
+        }
+    }
+
     private var visibleEntries: [Entry] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return book.entries.filter { entry in
             let matchesAccount = selectedAccount.map { account in
                 entry.accountID == account || entry.postings.contains { $0.accountID == account }
             } ?? true
+            guard matchesAccount, filter.includes(entry.kind) else { return false }
+            guard !term.isEmpty else { return true }
             let names = [entry.title, entry.note, accountName(entry.accountID), accountName(entry.destinationID), categoryName(entry.categoryID)]
-            let matchesSearch = term.isEmpty || names.contains { $0.localizedCaseInsensitiveContains(term) }
-            return matchesAccount && matchesSearch && filter.includes(entry.kind)
+            return names.contains { $0.localizedCaseInsensitiveContains(term) }
         }
         .sorted { $0.date > $1.date }
     }
@@ -129,9 +183,10 @@ struct LibraryScreen: View {
             let matchesAccount = selectedAccount.map { account in
                 plan.accountID == account || plan.allocations.contains { $0.accountID == account }
             } ?? true
+            guard matchesAccount, filter.includes(plan.kind.entryKind) else { return false }
+            guard !term.isEmpty else { return true }
             let names = [plan.title, plan.note, accountName(plan.accountID), categoryName(plan.categoryID)]
-            let matchesSearch = term.isEmpty || names.contains { $0.localizedCaseInsensitiveContains(term) }
-            return matchesAccount && matchesSearch && filter.includes(plan.kind.entryKind)
+            return names.contains { $0.localizedCaseInsensitiveContains(term) }
         }
     }
 
@@ -142,14 +197,17 @@ struct LibraryScreen: View {
                     ForEach(occurrences) { occurrence in
                         let plan = occurrence.plan
                         let date = libraryDate(occurrence.date, format: "d MMM yyyy")
-                        HStack(spacing: 10) {
+                        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 4 : 10, alignment: .center) {
                             Button { openEditor(.editPlan(occurrence)) } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(plan.title).fontWeight(.semibold).foregroundStyle(Palette.text)
-                                    Text("\(date) · \(accountName(plan.accountID))").foregroundStyle(Palette.muted)
+                                    Text("\(date) · \(accountName(plan.accountID))")
+                                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
+                                        .foregroundStyle(Palette.muted)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .frame(minHeight: 34)
+                                .multilineTextAlignment(.leading)
+                                .frame(minHeight: FinanceLayout.isPhone ? 48 : 34)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(LibraryRowButtonStyle())
@@ -159,15 +217,20 @@ struct LibraryScreen: View {
                                 store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: false) }
                             }
                             .accessibilityHint("Для «\(plan.title)» на \(date)")
+                            .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
                         }
+                        .padding(.vertical, FinanceLayout.isPhone ? 8 : 0)
                         if occurrence.id != occurrences.last?.id { libraryDivider }
                     }
                 }
-                .font(.system(size: 11))
-                .padding(.top, 5)
+                .font(FinanceLayout.isPhone ? .body : .system(size: 11))
+                .padding(.top, FinanceLayout.isPhone ? 4 : 5)
             }
-            .font(.system(size: 12, weight: .semibold))
-            .padding(.horizontal, 12)
+            #if os(iOS)
+            .disclosureGroupStyle(LibraryDisclosureStyle())
+            #endif
+            .font(FinanceLayout.isPhone ? .body : .system(size: 12, weight: .semibold))
+            .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
             .padding(.vertical, 8)
         }
     }
@@ -189,15 +252,80 @@ struct LibraryScreen: View {
     private func operationDay(_ date: Date) -> some View {
         let currentYear = Calendar.current.isDate(date, equalTo: ledgerToday, toGranularity: .year)
         return Text(libraryDate(date, format: currentYear ? "EEEE, d MMMM" : "EEEE, d MMMM yyyy").capitalizedFirstLetter)
-            .font(.system(size: 11, weight: .semibold))
+            .font(FinanceLayout.isPhone ? .footnote.weight(.semibold) : .system(size: 11, weight: .semibold))
             .foregroundStyle(Palette.muted)
-            .frame(maxWidth: .infinity, minHeight: 23, alignment: .leading)
-            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 36 : 23, alignment: .leading)
+            .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
             .background(Palette.raised)
             .accessibilityAddTraits(.isHeader)
     }
 
     private func operationRow(_ entry: Entry) -> some View {
+        #if os(iOS)
+        let expanded = expandedEntries.contains(entry.id)
+        let category = book.categories.first { $0.id == entry.categoryID }
+        let title = entry.kind == .transfer
+            ? "\(accountName(entry.accountID)) → \(accountName(entry.destinationID))"
+            : entry.title
+        let subtitle = entry.kind == .transfer
+            ? "Перевод"
+            : [accountName(entry.accountID), category?.name == entry.title ? nil : category?.name].compactMap { $0 }.joined(separator: " · ")
+        let tint = category.map { Palette.color($0.color) } ?? entry.kind.libraryTint
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button { openEditor(.editOperation(entry)) } label: {
+                    HStack(spacing: 12) {
+                        Glyph(category?.icon ?? entry.kind.librarySymbol, tint: tint, size: 40)
+                        LibraryValueLine(title: title, detail: subtitle, value: entryAmount(entry), tint: entry.kind.libraryTint)
+                    }
+                    .padding(.leading, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(LibraryRowButtonStyle())
+                .accessibilityHint("Изменить операцию")
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                        if expanded { expandedEntries.remove(entry.id) } else { expandedEntries.insert(entry.id) }
+                    }
+                } label: {
+                    Image(systemName: expanded ? "chevron.up" : "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Palette.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(LibraryRowButtonStyle())
+                .padding(.trailing, 4)
+                .accessibilityLabel(expanded ? "Скрыть подробности «\(entry.title)»" : "Действия и подробности «\(entry.title)»")
+            }
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !entry.note.isEmpty || !entry.allocations.isEmpty || entry.goalContribution != nil {
+                        operationDetails(entry)
+                    }
+                    HStack(spacing: 8) {
+                        LibraryAction("Изменить", symbol: "pencil") { openEditor(.editOperation(entry)) }
+                        Spacer(minLength: 0)
+                        OperationDeletionButton(entry: entry, store: store, onDelete: { expandedEntries.remove(entry.id) }) {
+                            Image(systemName: "trash")
+                                .font(.body)
+                                .frame(width: 44, height: 44)
+                                .contentShape(.rect)
+                        }
+                        .foregroundStyle(Palette.negative)
+                        .buttonStyle(LibraryRowButtonStyle())
+                        .accessibilityLabel("Удалить операцию «\(entry.title)»")
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.vertical, 8)
+                .background(Palette.raised.opacity(0.65))
+            }
+            libraryDivider
+        }
+        #else
         let isDistributed = !entry.allocations.isEmpty || entry.goalContribution != nil
         let expandable = isDistributed || !entry.note.isEmpty
         let expanded = expandedEntries.contains(entry.id)
@@ -212,7 +340,7 @@ struct LibraryScreen: View {
                             .frame(width: 22)
                             .accessibilityHidden(true)
                     }
-                    .frame(minHeight: FinanceLayout.isPhone ? 44 : 34)
+                    .frame(minHeight: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(LibraryRowButtonStyle())
@@ -228,12 +356,12 @@ struct LibraryScreen: View {
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(Palette.muted)
-                            .frame(width: FinanceLayout.isPhone ? 30 : 22, height: FinanceLayout.isPhone ? 40 : 24)
+                            .frame(width: 22, height: 24)
                     }
                     .buttonStyle(LibraryRowButtonStyle())
                     .help(isDistributed ? "Распределение по счетам" : "Показать заметку")
                     .accessibilityLabel(isDistributed ? "Распределение по счетам" : "Показать заметку")
-                } else if !FinanceLayout.isPhone {
+                } else {
                     Color.clear.frame(width: 22, height: 1)
                         .accessibilityHidden(true)
                 }
@@ -242,7 +370,7 @@ struct LibraryScreen: View {
                     Image(systemName: "trash")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Palette.muted)
-                        .frame(width: FinanceLayout.isPhone ? 44 : 22, height: FinanceLayout.isPhone ? 44 : 26)
+                        .frame(width: 22, height: 26)
                 }
                 .buttonStyle(LibraryRowButtonStyle())
                 .accessibilityLabel("Удалить операцию «\(entry.title)»")
@@ -254,33 +382,16 @@ struct LibraryScreen: View {
             if expanded { operationDetails(entry) }
             libraryDivider
         }
+        #endif
     }
 
+    #if os(macOS)
     private func operationColumns(_ entry: Entry) -> some View {
         let category = book.categories.first { $0.id == entry.categoryID }
         let tint = category.map { Palette.color($0.color) } ?? entry.kind.libraryTint
         return HStack(spacing: 10) {
             Glyph(category?.icon ?? entry.kind.librarySymbol, tint: tint, size: 28)
-            if FinanceLayout.isPhone {
-                VStack(alignment: .leading, spacing: 3) {
-                    if entry.kind == .transfer {
-                        Text("\(accountName(entry.accountID)) → \(accountName(entry.destinationID))")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(2)
-                    } else {
-                        Text(entry.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(2)
-                        Text([accountName(entry.accountID), category?.name].compactMap { $0 }.joined(separator: " · "))
-                            .font(.system(size: 11))
-                            .foregroundStyle(Palette.muted)
-                            .lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else if entry.kind == .transfer {
+            if entry.kind == .transfer {
                 Text("\(accountName(entry.accountID)) → \(accountName(entry.destinationID))")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Palette.text)
@@ -311,12 +422,14 @@ struct LibraryScreen: View {
                 .foregroundStyle(entry.kind.libraryTint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-                .frame(width: FinanceLayout.isPhone ? nil : 125, alignment: .trailing)
+                .frame(width: 125, alignment: .trailing)
         }
-        .frame(minHeight: FinanceLayout.isPhone ? 48 : 32)
+        .frame(minHeight: 32)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
+
+    #endif
 
     private func operationDetails(_ entry: Entry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -332,20 +445,24 @@ struct LibraryScreen: View {
             }
             if !entry.allocations.isEmpty || entry.goalContribution != nil {
                 ForEach(entry.postings) { posting in
-                    HStack {
-                        Text(accountName(posting.accountID))
-                        Spacer()
-                        Text(signedRub(posting.amount)).monospacedDigit()
+                    if FinanceLayout.isPhone {
+                        LibraryValueLine(title: accountName(posting.accountID), value: signedRub(posting.amount))
+                    } else {
+                        HStack {
+                            Text(accountName(posting.accountID))
+                            Spacer()
+                            Text(signedRub(posting.amount)).monospacedDigit()
+                        }
                     }
                 }
             }
         }
-        .font(.system(size: 11))
-        .padding(.vertical, 6)
-        .padding(.leading, 50)
-        .padding(.trailing, 44)
+        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
+        .padding(.vertical, FinanceLayout.isPhone ? 4 : 6)
+        .padding(.leading, FinanceLayout.isPhone ? 16 : 50)
+        .padding(.trailing, FinanceLayout.isPhone ? 16 : 44)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.raised.opacity(0.65))
+        .background(FinanceLayout.isPhone ? Color.clear : Palette.raised.opacity(0.65))
     }
 
     private func entryAmount(_ entry: Entry) -> String {
@@ -371,9 +488,9 @@ struct LibraryScreen: View {
             LibraryTable {
                 FinanceLayout.rowOnDesktop(spacing: 0) {
                     planSummary("Доходы", plan: totals.plannedIncome, fact: totals.actualIncome, tint: Palette.positive)
-                    if !FinanceLayout.isPhone { metricDivider }
+                    if FinanceLayout.isPhone { libraryDivider } else { metricDivider }
                     planSummary("Расходы", plan: totals.plannedExpense, fact: totals.actualExpense, tint: Palette.negative)
-                    if !FinanceLayout.isPhone { metricDivider }
+                    if FinanceLayout.isPhone { libraryDivider } else { metricDivider }
                     planSummary(
                         "Чистый поток",
                         plan: totals.plannedIncome - totals.plannedExpense,
@@ -386,9 +503,36 @@ struct LibraryScreen: View {
             planGroup("Доходы", kind: .income, occurrences: pending, facts: facts)
             planGroup("Расходы", kind: .expense, occurrences: pending, facts: facts)
         }
+        #if os(iOS)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    openEditor(.new(planned: true, date: selectedPlanningDate))
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .accessibilityLabel("Добавить план")
+                .keyboardShortcut("n")
+            }
+        }
+        #endif
     }
 
     private func planSummary(_ title: String, plan: Money, fact: Money, tint: Color) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            planFigures(planned: plan, actual: fact, tint: tint)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+        #else
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
@@ -408,7 +552,33 @@ struct LibraryScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
     }
+
+    #if os(iOS)
+    private func planFigures(planned: Money, actual: Money, tint: Color) -> some View {
+        let plan = Text(rub(planned)).font(.subheadline.weight(.medium))
+        let fact = Text(rub(actual)).font(.subheadline.weight(.semibold)).foregroundStyle(tint)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                Text("План").foregroundStyle(Palette.muted)
+                plan
+                Spacer(minLength: 12)
+                Text("Факт").foregroundStyle(Palette.muted)
+                fact
+            }
+            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                LabeledContent("План") { plan }
+                LabeledContent("Факт") { fact }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.subheadline)
+        .foregroundStyle(Palette.text)
+        .monospacedDigit()
+    }
+    #endif
 
     private func planGroup(
         _ title: String,
@@ -421,26 +591,34 @@ struct LibraryScreen: View {
         let tint = isIncome ? Palette.positive : Palette.negative
         return LibraryTable {
             VStack(spacing: 0) {
-                HStack {
+                HStack(spacing: 8) {
                     Label(title, systemImage: isIncome ? "arrow.down.left" : "arrow.up.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(tint)
+                        .font(FinanceLayout.isPhone ? .headline : .system(size: 13, weight: .semibold))
+                        .foregroundStyle(FinanceLayout.isPhone ? Palette.text : tint)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    LibraryAction(isIncome ? "Добавить доход" : "Добавить расход", symbol: "plus", tint: tint) {
+                    let actionTitle = isIncome ? "Добавить доход" : "Добавить расход"
+                    LibraryAction(FinanceLayout.isPhone ? "Добавить" : actionTitle, symbol: "plus",
+                                  tint: FinanceLayout.isPhone ? Palette.accent : tint) {
                         openEditor(.new(kind: isIncome ? .income : .expense, planned: true, date: selectedPlanningDate))
                     }
+                    .accessibilityLabel(actionTitle)
+                    #if os(iOS)
+                    .labelStyle(.iconOnly)
+                    #endif
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, FinanceLayout.isPhone ? 16 : 14)
+                .padding(.vertical, FinanceLayout.isPhone ? 8 : 0)
                 .frame(minHeight: 36)
-                .background(tint.opacity(0.07))
+                .background(FinanceLayout.isPhone ? Palette.surface : tint.opacity(0.07))
 
                 if items.isEmpty {
                     Text("В этом месяце нет открытых планов")
-                        .font(.system(size: 11))
+                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                         .foregroundStyle(Palette.muted)
-                        .padding(.horizontal, 14)
-                        .frame(maxWidth: .infinity, minHeight: 35, alignment: .leading)
+                        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 14)
+                        .padding(.bottom, FinanceLayout.isPhone ? 8 : 0)
+                        .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 40 : 35, alignment: .leading)
                 } else {
                     if !FinanceLayout.isPhone { planHeadline }
                     LazyVStack(spacing: 0) {
@@ -453,7 +631,7 @@ struct LibraryScreen: View {
                     }
                 }
             }
-            .padding(.bottom, 9)
+            .padding(.bottom, FinanceLayout.isPhone ? 0 : 9)
         }
     }
 
@@ -482,14 +660,14 @@ struct LibraryScreen: View {
         @ViewBuilder fields: () -> Fields,
         @ViewBuilder action: () -> Action
     ) -> some View {
-        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 6 : 14, alignment: .center) {
+        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 14, alignment: .center) {
             fields()
             action()
                 .frame(width: FinanceLayout.isPhone ? nil : 178, alignment: .trailing)
                 .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, FinanceLayout.isPhone ? 6 : 0)
+        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 14)
+        .padding(.vertical, FinanceLayout.isPhone ? 12 : 0)
     }
 
     @ViewBuilder
@@ -500,46 +678,40 @@ struct LibraryScreen: View {
         @ViewBuilder planned: () -> Planned,
         @ViewBuilder actual: () -> Actual
     ) -> some View {
-        if FinanceLayout.isPhone {
-            VStack(alignment: .leading, spacing: 6) {
-                name().frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 8) {
-                    date()
-                    status()
-                    Spacer(minLength: 2)
-                    Text("План").foregroundStyle(Palette.muted)
-                    planned()
-                    Text("Факт").foregroundStyle(Palette.muted)
-                    actual()
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            }
-        } else {
-            HStack(spacing: 10) {
-                name().frame(maxWidth: .infinity, alignment: .leading)
-                date().frame(width: 66, alignment: .leading)
-                status().frame(width: 82, alignment: .leading)
-                planned().frame(width: 108, alignment: .trailing)
-                actual().frame(width: 108, alignment: .trailing)
-            }
+        HStack(spacing: 10) {
+            name().frame(maxWidth: .infinity, alignment: .leading)
+            date().frame(width: 66, alignment: .leading)
+            status().frame(width: 82, alignment: .leading)
+            planned().frame(width: 108, alignment: .trailing)
+            actual().frame(width: 108, alignment: .trailing)
         }
     }
 
     private var monthStepper: some View {
-        HStack(spacing: 14) {
-            Button { shiftMonth(-1) } label: { Image(systemName: "chevron.left").frame(width: 26, height: 29) }
-                .buttonStyle(LibraryRowButtonStyle())
-                .accessibilityLabel("Предыдущий месяц")
+        let size: CGFloat = FinanceLayout.isPhone ? 44 : 26
+        return HStack(spacing: FinanceLayout.isPhone ? 8 : 14) {
+            Button { shiftMonth(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .frame(width: size, height: FinanceLayout.isPhone ? 44 : 29)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(LibraryRowButtonStyle())
+            .accessibilityLabel("Предыдущий месяц")
             Text(libraryDate(month, format: "LLLL yyyy").capitalizedFirstLetter)
-                .font(.system(size: 13, weight: .semibold))
-                .frame(minWidth: 110)
+                .font(FinanceLayout.isPhone ? .headline : .system(size: 13, weight: .semibold))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(Palette.text)
+                .frame(minWidth: FinanceLayout.isPhone ? nil : 110, maxWidth: FinanceLayout.isPhone ? .infinity : nil)
                 .accessibilityAddTraits(.isHeader)
-            Button { shiftMonth(1) } label: { Image(systemName: "chevron.right").frame(width: 26, height: 29) }
-                .buttonStyle(LibraryRowButtonStyle())
-                .accessibilityLabel("Следующий месяц")
+            Button { shiftMonth(1) } label: {
+                Image(systemName: "chevron.right")
+                    .frame(width: size, height: FinanceLayout.isPhone ? 44 : 29)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(LibraryRowButtonStyle())
+            .accessibilityLabel("Следующий месяц")
         }
-        .foregroundStyle(Palette.text)
+        .foregroundStyle(FinanceLayout.isPhone ? Palette.accent : Palette.text)
         .padding(4)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay {
@@ -550,7 +722,7 @@ struct LibraryScreen: View {
 
     private func shiftMonth(_ direction: Int) {
         if let revised = Calendar.current.date(byAdding: .month, value: direction, to: month) {
-            withAnimation(.easeInOut(duration: 0.18)) { month = revised }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { month = revised }
         }
     }
 
@@ -590,6 +762,36 @@ struct LibraryScreen: View {
 
         return planLine {
             Button { openEditor(.editPlan(occurrence)) } label: {
+                #if os(iOS)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Glyph(category?.icon ?? (item.kind == .income ? "arrow.down.left" : "arrow.up.right"),
+                              tint: glyphTint, size: 40)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Palette.text)
+                            Text("\(shortDate(occurrence.date)) · \(Text(status.title).foregroundStyle(status.tint))")
+                            if let recurrence = item.recurrence {
+                                Label(recurrence.title, systemImage: "repeat")
+                            }
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "pencil")
+                            .font(.body)
+                            .foregroundStyle(Palette.muted)
+                            .accessibilityHidden(true)
+                    }
+                    planFigures(planned: item.amount, actual: actual, tint: actual == 0 ? Palette.muted : tint)
+                }
+                .multilineTextAlignment(.leading)
+                .frame(minHeight: 48)
+                .padding(.bottom, 4)
+                .contentShape(.rect)
+                .accessibilityElement(children: .combine)
+                #else
                 planColumns {
                     HStack(spacing: 10) {
                         Glyph(category?.icon ?? (item.kind == .income ? "arrow.down.left" : "arrow.up.right"), tint: glyphTint, size: 28)
@@ -622,6 +824,7 @@ struct LibraryScreen: View {
                 .frame(minHeight: 32)
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .combine)
+                #endif
             }
             .buttonStyle(LibraryRowButtonStyle())
             .accessibilityHint(repeats ? "Изменить правило повторения" : "Изменить план")
@@ -635,20 +838,22 @@ struct LibraryScreen: View {
         let item = occurrence.plan
         let date = shortDate(occurrence.date)
         let actionHint = "Для «\(item.title)» на \(date)"
-        return HStack(spacing: 5) {
+        return HStack(spacing: FinanceLayout.isPhone ? 8 : 5) {
             Button { openEditor(.fulfillOccurrence(occurrence)) } label: {
                 Label("Записать факт", systemImage: "checkmark")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .lineLimit(FinanceLayout.isPhone ? nil : 1)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                    .minimumScaleFactor(FinanceLayout.isPhone ? 1 : 0.85)
             }
-            .buttonStyle(LibraryCompactButtonStyle(tint: tint))
+            .buttonStyle(LibraryCompactButtonStyle(tint: FinanceLayout.isPhone ? Palette.accent : tint))
             .accessibilityHint(actionHint)
 
             Button {
                 store.commit { try $0.setPlanOccurrenceSkipped(occurrence, skipped: true) }
             } label: {
                 Image(systemName: "forward.end")
-                    .frame(width: 11)
+                    .frame(width: FinanceLayout.isPhone ? nil : 11)
             }
             .buttonStyle(LibraryCompactButtonStyle(tint: Palette.muted))
             .help("Пропустить")
@@ -657,8 +862,7 @@ struct LibraryScreen: View {
 
             PlanDeletionButton(occurrence: occurrence, store: store) {
                 Image(systemName: "trash")
-                    .frame(width: FinanceLayout.isPhone ? 28 : 11,
-                           height: FinanceLayout.isPhone ? 44 : nil)
+                    .frame(width: FinanceLayout.isPhone ? nil : 11)
             }
             .buttonStyle(LibraryCompactButtonStyle(tint: Palette.negative))
             .help("Удалить план")
@@ -692,29 +896,58 @@ struct LibraryScreen: View {
                 totals.reserved += max(0, balance)
             }
         }
-        return VStack(alignment: .leading, spacing: 10) {
-            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 0, alignment: .center) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 10) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 12 : 0, alignment: .center) {
+                let reserved = Money(clamping: totals.reserved)
+                let total = Money(clamping: totals.all)
+                #if os(iOS)
+                LibraryTable {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) {
+                            accountTotal("Свободно", amount: available, tint: Palette.accent)
+                            metricDivider
+                            accountTotal("Вне лимита", amount: reserved, tint: Palette.muted)
+                            metricDivider
+                            accountTotal("Всего", amount: total, tint: Palette.text)
+                        }
+                        VStack(spacing: 8) {
+                            LibraryValueLine(title: "Свободно", value: rub(available), tint: Palette.accent)
+                            LibraryValueLine(title: "Вне лимита", value: rub(reserved), tint: Palette.muted)
+                            LibraryValueLine(title: "Всего", value: rub(total))
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .padding(.vertical, 12)
+                }
+                #else
                 HStack(spacing: 0) {
                     accountTotal("Свободно", amount: available, tint: Palette.accent)
                     metricDivider
-                    accountTotal("Вне лимита", amount: Money(clamping: totals.reserved), tint: Palette.muted)
+                    accountTotal("Вне лимита", amount: reserved, tint: Palette.muted)
                     metricDivider
-                    accountTotal("Всего", amount: Money(clamping: totals.all), tint: Palette.text)
-                    if FinanceLayout.isPhone { Spacer(minLength: 0) }
+                    accountTotal("Всего", amount: total, tint: Palette.text)
                 }
-                if !FinanceLayout.isPhone { Spacer(minLength: 8) }
-                HStack(spacing: 8) {
+                Spacer(minLength: 8)
+                #endif
+                let layout = FinanceLayout.isPhone && typeSize > .large
+                    ? AnyLayout(VStackLayout(spacing: 8))
+                    : AnyLayout(HStackLayout(spacing: 8))
+                layout {
                     if isReorderingAccounts || visible.count > 1 {
-                        LibraryAction(isReorderingAccounts ? "Готово" : "Порядок счетов",
-                                      symbol: isReorderingAccounts ? "checkmark" : "arrow.up.arrow.down") {
-                            isReorderingAccounts.toggle()
+                        Button { isReorderingAccounts.toggle() } label: {
+                            Label(isReorderingAccounts ? "Готово" : (FinanceLayout.isPhone ? "Порядок" : "Порядок счетов"),
+                                  systemImage: isReorderingAccounts ? "checkmark" : "arrow.up.arrow.down")
+                                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                                .fixedSize(horizontal: !FinanceLayout.isPhone, vertical: true)
                         }
+                        .buttonStyle(LibraryCompactButtonStyle())
+                        .accessibilityLabel(isReorderingAccounts ? "Готово" : "Порядок счетов")
                     }
                     LibraryAction("Новый счёт", symbol: "plus", primary: true) { activeSheet = .account(nil) }
                 }
                 .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
             }
-            .padding(.bottom, 2)
+            .padding(.bottom, FinanceLayout.isPhone ? 0 : 2)
 
             LibraryTable {
                 if visible.isEmpty {
@@ -723,14 +956,14 @@ struct LibraryScreen: View {
                     VStack(spacing: 0) {
                         if !FinanceLayout.isPhone { accountHeadline }
                         ForEach(Array(visible.enumerated()), id: \.element.id) { index, account in
-                            accountRow(account, at: index, count: visible.count)
+                            accountRow(account, balance: balances[account.id, default: 0], at: index, count: visible.count)
                             if index < visible.count - 1 { libraryDivider }
                         }
                     }
                 }
             }
 
-            if !archived.isEmpty { archivedAccounts(archived) }
+            if !archived.isEmpty { archivedAccounts(archived, balances: balances) }
         }
         .alert(accountRemoval?.mode == .archive ? "Переместить счёт в архив?" : "Удалить счёт?", isPresented: Binding(
             get: { accountRemoval != nil }, set: { if !$0 { accountRemoval = nil } }
@@ -748,47 +981,60 @@ struct LibraryScreen: View {
         }
     }
 
-    private func archivedAccounts(_ accounts: [Account]) -> some View {
+    private func archivedAccounts(_ accounts: [Account], balances: [UUID: Money]) -> some View {
         LibraryTable {
             DisclosureGroup("Архив счетов") {
                 ForEach(accounts) { account in
-                    HStack(spacing: 10) {
+                    let balance = balances[account.id, default: 0]
+                    HStack(spacing: FinanceLayout.isPhone ? 12 : 10) {
                         Glyph(account.icon, tint: Palette.color(account.color), size: 28)
+                        #if os(iOS)
+                        LibraryValueLine(title: account.name, value: rub(balance), tint: Palette.muted)
+                        #else
                         Text(account.name)
                             .lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(rub(book.balance(for: account.id)))
+                        Text(rub(balance))
                             .monospacedDigit()
                             .foregroundStyle(Palette.muted)
                             .lineLimit(1)
+                        #endif
                         LibraryAction("Вернуть", symbol: "arrow.uturn.backward") {
                             store.commit { try $0.restoreAccount(account.id) }
                         }
                         .accessibilityLabel("Вернуть счёт «\(account.name)»")
+                        #if os(iOS)
+                        .labelStyle(.iconOnly)
+                        #endif
                     }
-                    .frame(minHeight: 34)
+                    .frame(minHeight: FinanceLayout.isPhone ? 60 : 34)
                     if account.id != accounts.last?.id { libraryDivider }
                 }
                 .padding(.top, 5)
             }
-            .font(.system(size: 12, weight: .semibold))
-            .padding(.horizontal, 12)
+            #if os(iOS)
+            .disclosureGroupStyle(LibraryDisclosureStyle())
+            #endif
+            .font(FinanceLayout.isPhone ? .body : .system(size: 12, weight: .semibold))
+            .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
             .padding(.vertical, 8)
         }
     }
 
     private func accountTotal(_ title: String, amount: Money, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 4 : 3) {
             Text(title)
-                .font(.system(size: 10, weight: .medium))
+                .font(FinanceLayout.isPhone ? .footnote : .system(size: 10, weight: .medium))
                 .foregroundStyle(Palette.muted)
             Text(rub(amount))
-                .font(.system(size: 15, weight: .semibold))
+                .font(FinanceLayout.isPhone ? .body.weight(.semibold) : .system(size: 15, weight: .semibold))
                 .foregroundStyle(tint)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
+        .fixedSize(horizontal: FinanceLayout.isPhone, vertical: true)
+        .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
         .padding(.horizontal, 12)
         .accessibilityElement(children: .combine)
     }
@@ -809,27 +1055,45 @@ struct LibraryScreen: View {
         .background(Palette.raised)
     }
 
-    private func accountRow(_ account: Account, at index: Int, count: Int) -> some View {
+    private func accountRow(_ account: Account, balance: Money, at index: Int, count: Int) -> some View {
         let tint = Palette.color(account.color)
-        return FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
+        #if os(iOS)
+        let purpose = account.isSpendable ? "Для трат" : "Копилка"
+        let detail = account.annualRate > 0
+            ? "\(purpose) · \(percentText(account.annualRate))% годовых" + (account.accruesDaily ? "" : " · без начисления")
+            : purpose
+        return HStack(spacing: 4) {
+            Button { activeSheet = .account(account) } label: {
+                HStack(spacing: 12) {
+                    Glyph(account.icon, tint: tint, size: 40)
+                    LibraryValueLine(title: account.name, detail: detail, value: rub(balance))
+                }
+                .padding(.vertical, 12)
+                .padding(.leading, 16)
+                .frame(minHeight: 48)
+                .contentShape(.rect)
+            }
+            .buttonStyle(LibraryRowButtonStyle())
+            .accessibilityHint("Изменить счёт")
+            if isReorderingAccounts {
+                accountMoveButton(account, up: true, isDisabled: index == 0)
+                accountMoveButton(account, up: false, isDisabled: index == count - 1)
+            } else {
+                accountActions(account)
+            }
+        }
+        .padding(.trailing, 4)
+        #else
+        return HStack(spacing: 10) {
             HStack(spacing: 10) {
                 Button { activeSheet = .account(account) } label: {
                     HStack(spacing: 10) {
                         Glyph(account.icon, tint: tint, size: 28)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(account.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Palette.text)
-                                .lineLimit(FinanceLayout.isPhone ? 2 : 1)
-                            if FinanceLayout.isPhone {
-                                HStack(spacing: 6) {
-                                    Text(account.isSpendable ? "Для трат" : "Копилка")
-                                        .foregroundStyle(Palette.muted)
-                                    if account.annualRate > 0 { accountRate(account) }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(account.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(minHeight: 32)
                     .contentShape(Rectangle())
@@ -837,20 +1101,18 @@ struct LibraryScreen: View {
                 .buttonStyle(LibraryRowButtonStyle())
                 .accessibilityHint("Изменить счёт")
 
-                if !FinanceLayout.isPhone {
-                    Text(account.isSpendable ? "Для трат" : "Копилка")
-                        .foregroundStyle(Palette.muted)
-                        .frame(width: 105, alignment: .leading)
-                    accountRate(account)
-                        .frame(width: 108, alignment: .leading)
-                }
-                Text(rub(book.balance(for: account.id)))
+                Text(account.isSpendable ? "Для трат" : "Копилка")
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 105, alignment: .leading)
+                accountRate(account)
+                    .frame(width: 108, alignment: .leading)
+                Text(rub(balance))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Palette.text)
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .frame(width: FinanceLayout.isPhone ? nil : 125, alignment: .trailing)
+                    .frame(width: 125, alignment: .trailing)
             }
             Group {
                 if isReorderingAccounts {
@@ -862,13 +1124,12 @@ struct LibraryScreen: View {
                     accountActions(account)
                 }
             }
-            .frame(width: FinanceLayout.isPhone ? nil : 97, alignment: .trailing)
-            .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
+            .frame(width: 97, alignment: .trailing)
         }
         .font(.system(size: 11))
         .padding(.horizontal, 12)
-        .padding(.vertical, FinanceLayout.isPhone ? 6 : 0)
         .frame(minHeight: 36)
+        #endif
     }
 
     private func accountMoveButton(_ account: Account, up: Bool, isDisabled: Bool) -> some View {
@@ -878,7 +1139,7 @@ struct LibraryScreen: View {
             store.commit { $0.moveAccount(account.id, up: up) }
         } label: {
             Image(systemName: up ? "arrow.up" : "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
+                .font(FinanceLayout.isPhone ? .body.weight(.semibold) : .system(size: 12, weight: .semibold))
                 .foregroundStyle(isDisabled ? Palette.muted.opacity(0.45) : Palette.accent)
                 .frame(width: size, height: size)
                 .contentShape(Rectangle())
@@ -891,9 +1152,14 @@ struct LibraryScreen: View {
 
     private func accountActions(_ account: Account) -> some View {
         HStack(spacing: 4) {
+            #if os(macOS)
             Button("Сверить") { activeSheet = .reconcile(account) }
                 .buttonStyle(LibraryCompactButtonStyle())
+            #endif
             Menu {
+                #if os(iOS)
+                Button("Сверить остаток", systemImage: "checkmark.rectangle") { activeSheet = .reconcile(account) }
+                #endif
                 Button("Изменить счёт", systemImage: "pencil") { activeSheet = .account(account) }
                 Button("Добавить расход", systemImage: "arrow.up.right") { openEditor(.new(kind: .expense, accountID: account.id)) }
                 Button("Добавить доход", systemImage: "arrow.down.left") { openEditor(.new(kind: .income, accountID: account.id)) }
@@ -902,12 +1168,16 @@ struct LibraryScreen: View {
                 Button("Удалить счёт", systemImage: "trash", role: .destructive) { requestAccountRemoval(account) }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.muted)
-                    .frame(width: FinanceLayout.isPhone ? 34 : nil, height: FinanceLayout.isPhone ? 36 : nil)
+                    .font(FinanceLayout.isPhone ? .body.weight(.semibold) : .system(size: 12, weight: .semibold))
+                    .foregroundStyle(FinanceLayout.isPhone ? Palette.accent : Palette.muted)
+                    .frame(width: FinanceLayout.isPhone ? 44 : nil, height: FinanceLayout.isPhone ? 44 : nil)
                     .contentShape(.rect)
             }
+            #if os(iOS)
+            .buttonStyle(.plain)
+            #else
             .menuStyle(.borderlessButton)
+            #endif
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Действия со счётом")
@@ -940,7 +1210,7 @@ struct LibraryScreen: View {
     // MARK: Goals
 
     private var goals: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 10) {
             LibraryAction("Новая цель", symbol: "plus", primary: true) { activeSheet = .goal(nil) }
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
@@ -965,31 +1235,37 @@ struct LibraryScreen: View {
         let tint = Palette.color(goal.color)
         let edit = Button { activeSheet = .goal(goal) } label: {
             if FinanceLayout.isPhone {
-                HStack(spacing: 10) {
-                    Glyph(goal.icon, tint: tint, size: 32)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(goal.name).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                            Spacer(minLength: 4)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Glyph(goal.icon, tint: tint, size: 40)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(goal.name).font(.body.weight(.medium))
                             if let date = goal.date {
-                                Text("К \(shortDate(date))").foregroundStyle(Palette.muted)
+                                Text("К \(fullDate(date))")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Palette.muted)
                             }
                         }
-                        ProgressView(value: progress)
-                            .progressViewStyle(.linear)
-                            .tint(tint)
-                            .accessibilityLabel("Прогресс накопления")
-                        Text(rub(current) + " из " + rub(goal.target))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "pencil")
+                            .font(.body)
+                            .foregroundStyle(Palette.muted)
+                            .accessibilityHidden(true)
                     }
-                    Image(systemName: "pencil")
-                        .foregroundStyle(Palette.muted)
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .tint(tint)
+                        .accessibilityLabel("Прогресс накопления")
+                    Text(rub(current) + " из " + rub(goal.target))
+                        .font(.subheadline.weight(.medium))
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.system(size: 11))
+                .multilineTextAlignment(.leading)
                 .foregroundStyle(Palette.text)
-                .padding(12)
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 8)
                 .contentShape(.rect)
             } else {
                 HStack(spacing: 10) {
@@ -1030,8 +1306,8 @@ struct LibraryScreen: View {
             LibraryAction("Потратить", symbol: "arrow.up.right") { spendFromGoal(goal) }
                 .accessibilityLabel("Потратить с цели «\(goal.name)»")
                 .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
-                .padding(.trailing, 12)
-                .padding(.bottom, FinanceLayout.isPhone ? 8 : 0)
+                .padding(.trailing, FinanceLayout.isPhone ? 16 : 12)
+                .padding(.bottom, FinanceLayout.isPhone ? 12 : 0)
         }
     }
 
@@ -1050,7 +1326,7 @@ struct LibraryScreen: View {
     private var debts: some View {
         let incoming = book.debts.filter { $0.direction == .owedToMe }
         let outgoing = book.debts.filter { $0.direction == .iOwe }
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 10) {
             LibraryAction("Новый долг", symbol: "plus", primary: true) { activeSheet = .debt(nil) }
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
@@ -1082,6 +1358,13 @@ struct LibraryScreen: View {
         let total = sorted.reduce(0) { $0 + book.remaining(for: $1) }
         return LibraryTable {
             VStack(spacing: 0) {
+                #if os(iOS)
+                LibraryValueLine(title: title, value: rub(total), tint: tint)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(Palette.raised)
+                    .accessibilityAddTraits(.isHeader)
+                #else
                 HStack {
                     Text(title)
                         .font(.system(size: 12, weight: .semibold))
@@ -1096,6 +1379,7 @@ struct LibraryScreen: View {
                 .frame(minHeight: 28)
                 .background(tint.opacity(0.07))
                 .accessibilityAddTraits(.isHeader)
+                #endif
 
                 ForEach(sorted) { debt in
                     debtRow(debt, tint: tint)
@@ -1107,9 +1391,24 @@ struct LibraryScreen: View {
 
     private func debtRow(_ debt: Debt, tint: Color) -> some View {
         let remaining = book.remaining(for: debt)
-        return FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
+        return FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 10, alignment: .center) {
             if FinanceLayout.isPhone {
-                debtDetails(debt, remaining: remaining, tint: tint, compact: true)
+                let date = debt.dueDate.map { "К \(fullDate($0))" } ?? "Открыт \(shortDate(debt.date))"
+                let detail = remaining == debt.amount ? date : "\(date) · из \(rub(debt.amount))"
+                Button { activeSheet = .debt(debt) } label: {
+                    HStack(spacing: 12) {
+                        Glyph("person.fill", tint: tint, size: 40)
+                        LibraryValueLine(title: debt.name, detail: detail, value: rub(remaining), tint: tint)
+                        Image(systemName: "pencil")
+                            .font(.body)
+                            .foregroundStyle(Palette.muted)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: 48)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(LibraryRowButtonStyle())
+                .accessibilityHint("Изменить долг")
             } else {
                 ViewThatFits(in: .horizontal) {
                     debtDetails(debt, remaining: remaining, tint: tint, compact: false)
@@ -1124,7 +1423,7 @@ struct LibraryScreen: View {
                         }
                     } else {
                         Text("Погашен")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 11, weight: .medium))
                             .foregroundStyle(Palette.positive)
                     }
                 }
@@ -1133,8 +1432,8 @@ struct LibraryScreen: View {
             }
             .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .trailing)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, FinanceLayout.isPhone ? 6 : 0)
+        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
+        .padding(.vertical, FinanceLayout.isPhone ? 12 : 0)
         .frame(minHeight: 35)
     }
 
@@ -1186,8 +1485,8 @@ struct LibraryScreen: View {
             debtRemoval = (debt, book.entries.filter { $0.debtID == debt.id })
         } label: {
             Image(systemName: "trash")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Palette.muted)
+                .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 12, weight: .medium))
+                .foregroundStyle(FinanceLayout.isPhone ? Palette.negative : Palette.muted)
                 .frame(width: size, height: size)
                 .contentShape(Rectangle())
         }
@@ -1199,7 +1498,7 @@ struct LibraryScreen: View {
     // MARK: Categories
 
     private var categories: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 10) {
             LibraryAction("Новая категория", symbol: "plus", primary: true) { activeSheet = .category(nil) }
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
@@ -1214,35 +1513,39 @@ struct LibraryScreen: View {
         return LibraryTable {
             VStack(spacing: 0) {
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 12)
+                    .font(FinanceLayout.isPhone ? .headline : .system(size: 12, weight: .semibold))
+                    .foregroundStyle(FinanceLayout.isPhone ? Palette.text : tint)
+                    .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
+                    .padding(.vertical, FinanceLayout.isPhone ? 12 : 0)
                     .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .background(tint.opacity(0.07))
+                    .background(FinanceLayout.isPhone ? Palette.raised : tint.opacity(0.07))
                     .accessibilityAddTraits(.isHeader)
                 if items.isEmpty {
                     Text("Пока нет категорий")
-                        .font(.system(size: 11))
+                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                         .foregroundStyle(Palette.muted)
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 35, alignment: .leading)
+                        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
+                        .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 52 : 35, alignment: .leading)
                 }
                 ForEach(items) { category in
                     Button { activeSheet = .category(category) } label: {
-                        HStack(spacing: 10) {
-                            Glyph(category.icon, tint: Palette.color(category.color), size: 27)
+                        HStack(spacing: FinanceLayout.isPhone ? 12 : 10) {
+                            Glyph(category.icon, tint: Palette.color(category.color), size: FinanceLayout.isPhone ? 40 : 27)
                             Text(category.name)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 12, weight: .medium))
                                 .foregroundStyle(Palette.text)
-                                .lineLimit(1)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(FinanceLayout.isPhone ? nil : 1)
                             Spacer(minLength: 0)
                             Image(systemName: "pencil")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(FinanceLayout.isPhone ? .body : .system(size: 10, weight: .medium))
                                 .foregroundStyle(Palette.muted)
-                                .frame(width: 22)
+                                .frame(width: FinanceLayout.isPhone ? 24 : 22)
+                                .accessibilityHidden(true)
                         }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 33)
+                        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 12)
+                        .padding(.vertical, FinanceLayout.isPhone ? 8 : 0)
+                        .frame(minHeight: FinanceLayout.isPhone ? 56 : 33)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(LibraryRowButtonStyle())
@@ -1261,9 +1564,10 @@ struct LibraryScreen: View {
 
     private var libraryDivider: some View {
         Rectangle().fill(Palette.line.opacity(0.8))
-            .frame(height: 1)
-            .padding(.leading, 50)
+            .frame(height: FinanceLayout.isPhone ? 0.5 : 1)
+            .padding(.leading, FinanceLayout.isPhone ? 16 : 50)
             .accessibilityHidden(true)
+            .allowsHitTesting(false)
     }
 
     private func accountName(_ id: UUID?) -> String {
@@ -1272,6 +1576,50 @@ struct LibraryScreen: View {
 
     private func categoryName(_ id: UUID?) -> String {
         book.categories.first { $0.id == id }?.name ?? ""
+    }
+}
+
+/// Preserve the full amount. On narrow displays, place it under the title
+/// instead of making both the title and the value hard to read.
+private struct LibraryValueLine: View {
+    @ScaledMetric(relativeTo: .body) private var titleWidth: CGFloat = 124
+    let title: String
+    var detail: String? = nil
+    let value: String
+    var tint: Color = Palette.text
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    name
+                        .frame(idealWidth: titleWidth, maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    amount.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    name.fixedSize(horizontal: false, vertical: true)
+                    amount.fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var name: some View {
+        Text(title).font(.body.weight(.medium)).foregroundStyle(Palette.text)
+    }
+
+    private var amount: some View {
+        Text(value).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(tint)
     }
 }
 
@@ -1336,7 +1684,9 @@ struct LibraryAction: View {
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
-                .fixedSize()
+                .fixedSize(horizontal: !FinanceLayout.isPhone, vertical: true)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: FinanceLayout.isPhone && primary ? .infinity : nil)
         }
         .buttonStyle(LibraryCompactButtonStyle(primary: primary, tint: tint))
     }
@@ -1349,27 +1699,63 @@ private struct LibraryTable<Content: View>: View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Palette.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 16 : 12))
             .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Palette.line, lineWidth: 1)
+                RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 16 : 12)
+                    .strokeBorder(Palette.line, lineWidth: FinanceLayout.isPhone ? 0.5 : 1)
                     .allowsHitTesting(false)
             }
     }
 }
 
+#if os(iOS)
+private struct LibraryDisclosureStyle: DisclosureGroupStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                    configuration.isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    configuration.label
+                    Spacer(minLength: 0)
+                    Image(systemName: configuration.isExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundStyle(Palette.accent)
+                        .accessibilityHidden(true)
+                }
+                .font(.headline)
+                .foregroundStyle(Palette.text)
+                .frame(minHeight: 44)
+                .contentShape(.rect)
+            }
+            .buttonStyle(LibraryRowButtonStyle())
+            .accessibilityValue(configuration.isExpanded ? "Развёрнуто" : "Свёрнуто")
+            if configuration.isExpanded {
+                configuration.content
+            }
+        }
+    }
+}
+#endif
+
 private struct LibraryCompactButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
     var primary = false
     var tint = Palette.accent
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 11, weight: .semibold))
+            .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 11, weight: .semibold))
             .foregroundStyle(primary ? Palette.onSolidAccent : tint)
-            .padding(.horizontal, 8)
-            .frame(minHeight: 25)
-            .background(primary ? Palette.solidAccent : tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
-            .opacity(configuration.isPressed ? 0.72 : 1)
+            .padding(.horizontal, FinanceLayout.isPhone ? 12 : 8)
+            .padding(.vertical, FinanceLayout.isPhone ? 8 : 0)
+            .frame(minWidth: FinanceLayout.isPhone ? 44 : nil, minHeight: FinanceLayout.isPhone ? 48 : 25)
+            .background(primary ? Palette.solidAccent : tint.opacity(0.13),
+                        in: RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 12 : 6))
+            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.48)
             .contentShape(Rectangle())
     }
 }

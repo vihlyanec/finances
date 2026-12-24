@@ -12,11 +12,15 @@ struct OverviewScreen: View {
     var body: some View {
         let forecast = book.forecast(now: today, days: 30)
         VStack(spacing: 16) {
+            #if os(iOS)
+            mobileBalance(forecast)
+            #else
             FinanceLayout.rowOnDesktop(spacing: 16) {
                 mainBalance(forecast)
                 SpendLimitCard(forecast: forecast, horizon: 30) { select(.analytics) }
                     .frame(width: FinanceLayout.isPhone ? nil : 290)
             }
+            #endif
 
             if book.entries.isEmpty && book.plans.isEmpty && book.accounts.allSatisfy({ $0.openingBalance == 0 }) {
                 startCard
@@ -35,6 +39,68 @@ struct OverviewScreen: View {
         .padding(.bottom, 1)
     }
 
+    #if os(iOS)
+    private func mobileBalance(_ forecast: Forecast) -> some View {
+        let total = book.accounts.reduce(Int64.zero) { $0 + book.balance(for: $1.id, through: today) }
+        let hasRisk = forecast.firstShortfall != nil || forecast.firstAccountShortfall != nil
+        return FinanceCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Button { select(.accounts) } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Label("Доступно к тратам", systemImage: "wallet.bifold")
+                                .font(.headline)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").foregroundStyle(Palette.accent)
+                        }
+                        Text(rub(forecast.startingBalance))
+                            .font(.largeTitle.weight(.semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.58)
+                        Text("На всех счетах \(rub(total))")
+                            .font(.subheadline)
+                            .monospacedDigit()
+                            .foregroundStyle(Palette.muted)
+                    }
+                    .foregroundStyle(Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(RowHighlightStyle())
+                .accessibilityHint("Открыть счета")
+                Divider()
+                Button { select(.analytics) } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Можно тратить в день")
+                                .font(.subheadline)
+                                .foregroundStyle(Palette.muted)
+                            Text(rub(forecast.safeDaily))
+                                .font(.title2.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Palette.text)
+                            if hasRisk {
+                                Label(forecastTag(forecast), systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(forecast.firstShortfall != nil ? Palette.negative : Palette.amber)
+                                    .font(.subheadline.weight(.medium))
+                            } else {
+                                Text("С учётом плана на 30 дней")
+                                    .font(.footnote)
+                                    .foregroundStyle(Palette.muted)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").foregroundStyle(Palette.accent)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(RowHighlightStyle())
+                .accessibilityHint("Открыть аналитику")
+            }
+        }
+    }
+    #else
     private func mainBalance(_ forecast: Forecast) -> some View {
         let total = book.accounts.reduce(Int64.zero) { $0 + book.balance(for: $1.id, through: today) }
         return VStack(alignment: .leading, spacing: 0) {
@@ -93,6 +159,7 @@ struct OverviewScreen: View {
                 .allowsHitTesting(false)
         }
     }
+    #endif
 
     private func forecastTag(_ forecast: Forecast) -> String {
         if let date = forecast.firstShortfall {
@@ -108,23 +175,27 @@ struct OverviewScreen: View {
         FinanceCard(padding: 14) {
             FinanceLayout.rowOnDesktop(spacing: 13, alignment: .center) {
                 HStack(spacing: 13) {
-                    Glyph("sparkle.magnifyingglass", size: 37)
+                    Glyph(FinanceLayout.isPhone ? "wallet.bifold" : "sparkle.magnifyingglass", size: 37)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Начните с текущих остатков")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(FinanceLayout.isPhone ? .headline : .system(size: 13, weight: .semibold))
                         Text("Сверьте счета и добавьте ожидаемые поступления и платежи.")
-                            .font(.system(size: 12))
+                            .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
                             .foregroundStyle(Palette.muted)
                     }
                 }
                 if !FinanceLayout.isPhone { Spacer(minLength: 6) }
-                HStack(spacing: 8) {
+                FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
                     if !isDemo {
-                        Button("Посмотреть пример", action: showDemo)
-                            .buttonStyle(FinanceButtonStyle())
+                        Button(action: showDemo) {
+                            Text("Посмотреть пример").frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                        }
+                        .buttonStyle(FinanceButtonStyle())
                     }
-                    Button("Мои счета") { select(.accounts) }
-                        .buttonStyle(FinanceButtonStyle(primary: true))
+                    Button { select(.accounts) } label: {
+                        Text("Мои счета").frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                    }
+                    .buttonStyle(FinanceButtonStyle(primary: true))
                 }
             }
         }
@@ -189,7 +260,7 @@ struct OverviewScreen: View {
                 .buttonStyle(FinanceButtonStyle())
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minHeight: 272, alignment: .topLeading)
+            .frame(minHeight: FinanceLayout.isPhone ? nil : 272, alignment: .topLeading)
         }
     }
 
@@ -199,6 +270,9 @@ struct OverviewScreen: View {
             .prefix(4)
         return FinanceCard(padding: 17) {
             VStack(alignment: .leading, spacing: 12) {
+                #if os(iOS)
+                mobileLink("Последние операции", page: .operations)
+                #else
                 HStack {
                     SectionHeading("Последние операции")
                     Spacer()
@@ -208,6 +282,7 @@ struct OverviewScreen: View {
                     }
                     .buttonStyle(FinanceButtonStyle())
                 }
+                #endif
                 if items.isEmpty {
                     EmptyNotice("Операций пока нет", detail: "Первый доход или расход появится здесь.", symbol: "arrow.left.arrow.right")
                 } else {
@@ -218,12 +293,16 @@ struct OverviewScreen: View {
                             let total = entry.postings.reduce(Int64.zero) { $0 + $1.amount }
                             let color = total > 0 ? Palette.positive : Palette.text
                             Button {
+                                #if os(iOS)
+                                edit(.editOperation(entry))
+                                #else
                                 if entry.planID != nil || entry.kind == .interest || entry.kind == .debtIn
                                     || entry.kind == .debtOut || entry.kind == .adjustment {
                                     select(.operations)
                                 } else {
                                     edit(.editOperation(entry))
                                 }
+                                #endif
                             } label: {
                                 SummaryRow(
                                     icon: category?.icon ?? entry.defaultGlyph,
@@ -242,9 +321,28 @@ struct OverviewScreen: View {
         }
     }
 
+    #if os(iOS)
+    private func mobileLink(_ title: String, page: FinancePage) -> some View {
+        Button { select(page) } label: {
+            HStack(spacing: 12) {
+                SectionHeading(title)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").foregroundStyle(Palette.accent)
+            }
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(RowHighlightStyle())
+        .accessibilityHint("Открыть раздел «\(page.title)»")
+    }
+    #endif
+
     private var accountPreview: some View {
         FinanceCard(padding: 17) {
             VStack(alignment: .leading, spacing: 12) {
+                #if os(iOS)
+                mobileLink("Счета", page: .accounts)
+                #else
                 HStack {
                     SectionHeading("Счета")
                     Spacer()
@@ -254,6 +352,7 @@ struct OverviewScreen: View {
                     .buttonStyle(FinanceButtonStyle())
                     .help("Все счета")
                 }
+                #endif
                 VStack(spacing: 2) {
                     ForEach(book.activeAccounts.prefix(3)) { account in
                         Button { select(.accounts) } label: {
@@ -368,6 +467,10 @@ private struct SummaryRow: View {
     let amountColor: Color
 
     var body: some View {
+        #if os(iOS)
+        MobileAmountRow(icon: icon, tint: color, title: title, caption: caption,
+                        amount: amount, amountColor: amountColor)
+        #else
         HStack(spacing: 9) {
             Glyph(icon, tint: color, size: 31)
             VStack(alignment: .leading, spacing: 3) {
@@ -393,6 +496,7 @@ private struct SummaryRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
+        #endif
     }
 }
 
@@ -407,6 +511,10 @@ struct RowHighlightStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
+                #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+                #endif
                 .background(
                     Palette.accent.opacity(configuration.isPressed ? 0.12 : hovered ? 0.07 : 0),
                     in: RoundedRectangle(cornerRadius: 8)

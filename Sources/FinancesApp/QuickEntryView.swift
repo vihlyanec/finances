@@ -32,6 +32,12 @@ struct QuickEntryView: View {
     @State private var manualRequest: UUID?
     @State private var runningRequest: Interpretation?
     @FocusState private var inputFocused: Bool
+    #if os(iOS)
+    @FocusState private var detailFocus: DetailField?
+    private enum DetailField: Hashable {
+        case title, amount, percent(UUID)
+    }
+    #endif
 
     private enum CategorySelection {
         case automatic, explicit(UUID?)
@@ -91,35 +97,104 @@ struct QuickEntryView: View {
 
     var body: some View {
         #if os(iOS)
-        ScrollView {
-            HStack {
-                SectionHeading("Быстрая операция")
-                Spacer()
-                Button("Закрыть", systemImage: "xmark", action: onClose)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(FinanceButtonStyle())
+        NavigationStack {
+            ScrollViewReader { reader in
+                ScrollView {
+                    fields
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: highlightedSuggestion) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) { submitBar }
+                .background(Palette.canvas)
+                .navigationTitle("Быстрая операция")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Закрыть", systemImage: "xmark", action: onClose)
+                    }
+                }
+                .alert("Проверь операцию", isPresented: Binding(
+                    get: { error != nil },
+                    set: { if !$0 { error = nil } }
+                )) {
+                    Button("Закрыть", role: .cancel) { error = nil }
+                } message: {
+                    Text(error ?? "")
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            fields
         }
-        .scrollDismissesKeyboard(.interactively)
-        .background(Palette.canvas)
-        .foregroundStyle(Palette.text)
+        .tint(Palette.accent)
         #else
         fields.onExitCommand(perform: cancelOrDismissPicker)
         #endif
     }
 
+    #if os(iOS)
+    private var submitBar: some View {
+        let parsed = QuickEntryParser.parse(text)
+        return HStack(spacing: 8) {
+            if inputFocused || detailFocus != nil {
+                Button {
+                    inputFocused = false
+                    detailFocus = nil
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.title3)
+                        .frame(minWidth: 48, minHeight: 48)
+                        .contentShape(.rect)
+                }
+                .accessibilityLabel("Скрыть клавиатуру")
+            }
+            Button(action: submit) {
+                Text(submitTitle(for: parsed))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(FinanceButtonStyle(primary: true))
+            .disabled(phrase.isEmpty || didSave || accounts.isEmpty || !store.isBookAvailable)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(Palette.muted)
+                .accessibilityHidden(true)
+            content()
+        }
+    }
+    #endif
+
     private var fields: some View {
         let parsed = QuickEntryParser.parse(text)
         let request = interpretationRequest
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 10) {
             entryField(parsed)
-
+            #if os(iOS)
+            if !store.isBookAvailable {
+                Text("Книга недоступна. Проверь доступ к хранилищу «Финансов».")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.negative)
+            } else if accounts.isEmpty || (kind == .transfer && accounts.count < 2) {
+                Text(accounts.isEmpty
+                     ? "Сначала добавь счёт в разделе «Счета»."
+                     : "Для перевода нужен второй счёт. Добавь его в разделе «Счета».")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.muted)
+            }
+            if review == nil, let command = pickerCommand(for: parsed) {
+                suggestions(for: command, parsed: parsed)
+            }
+            #endif
             if let review { reviewFields(review) }
             metadataRow(parsed)
 
+            #if os(macOS)
             if review != nil, connection.isConnected {
                 chatGPTControls
             }
@@ -127,6 +202,7 @@ struct QuickEntryView: View {
             if review == nil, let command = pickerCommand(for: parsed) {
                 suggestions(for: command, parsed: parsed)
             }
+            #endif
 
             Group {
                 if kind == .income {
@@ -136,6 +212,11 @@ struct QuickEntryView: View {
                 }
             }
 
+            #if os(iOS)
+            if review != nil, connection.isConnected {
+                chatGPTControls
+            }
+            #else
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(.system(size: 12, weight: .medium))
@@ -143,12 +224,13 @@ struct QuickEntryView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.updatesFrequently)
             }
+            #endif
         }
         .padding(16)
         .frame(width: FinanceLayout.isPhone ? nil : 562)
         .background(Palette.canvas)
         .foregroundStyle(Palette.text)
-        .onAppear { inputFocused = true }
+        .onAppear { inputFocused = !FinanceLayout.isPhone || (!accounts.isEmpty && store.isBookAvailable) }
         .onChange(of: text) { _, value in
             highlightedSuggestion = nil
             if recognizedText == value {
@@ -186,15 +268,20 @@ struct QuickEntryView: View {
     }
 
     private func entryField(_ parsed: QuickEntryParseResult) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: FinanceLayout.isPhone ? 12 : 10) {
             Image(systemName: "bolt")
-                .font(.system(size: 17, weight: .semibold))
+                .font(FinanceLayout.isPhone ? .title3 : .system(size: 17, weight: .semibold))
                 .foregroundStyle(Palette.accent)
                 .accessibilityHidden(true)
 
-            TextField("Дикси 500 продукты", text: $text)
+            TextField("Дикси 500 продукты", text: $text, axis: FinanceLayout.isPhone ? .vertical : .horizontal)
                 .textFieldStyle(.plain)
-                .font(.system(size: 16, weight: .medium))
+                .font(FinanceLayout.isPhone ? .body : .system(size: 16, weight: .medium))
+                #if os(iOS)
+                .lineLimit(1...4)
+                .frame(minHeight: 48)
+                .submitLabel(.done)
+                #endif
                 .focused($inputFocused)
                 .accessibilityLabel("Быстрый ввод операции")
                 .accessibilityHint("Введите сумму и описание операции обычной фразой")
@@ -202,6 +289,7 @@ struct QuickEntryView: View {
                 .onKeyPress(.upArrow) { moveSelection(-1) }
                 .onKeyPress(.downArrow) { moveSelection(1) }
 
+            #if os(macOS)
             let action = submitTitle(for: parsed)
             Button(action: submit) {
                 Text(action)
@@ -209,15 +297,20 @@ struct QuickEntryView: View {
             .buttonStyle(FinanceButtonStyle(primary: true))
             .help("\(action) (Enter)")
             .disabled(didSave || phrase.isEmpty || (review != nil && !isReadyToSave(parsed)))
+            #endif
         }
         .padding(.horizontal, 12)
-        .frame(height: 48)
+        .frame(minHeight: FinanceLayout.isPhone ? 52 : 48)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(inputFocused ? Palette.accent.opacity(0.65) : Palette.line)
                 .allowsHitTesting(false)
         }
+        #if os(iOS)
+        .contentShape(.rect)
+        .onTapGesture { inputFocused = true }
+        #endif
     }
 
     private func submitTitle(for parsed: QuickEntryParseResult) -> String {
@@ -227,6 +320,37 @@ struct QuickEntryView: View {
 
     private func reviewFields(_ review: LivePhrase) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            #if os(iOS)
+            VStack(alignment: .leading, spacing: 16) {
+                let title = isDebt ? "Имя" : "Название операции"
+                labeledField(title) {
+                    TextField(kind == .transfer ? "Перевод" : title, text: Binding(
+                        get: { self.review?.title ?? "" },
+                        set: { livePhrase?.editedTitle = $0; error = nil }
+                    ))
+                    .accessibilityLabel(title)
+                    .textFieldStyle(.plain)
+                    .focused($detailFocus, equals: .title)
+                    .submitLabel(.next)
+                    .onSubmit { detailFocus = .amount }
+                    .compactFinanceField()
+                    .onTapGesture { detailFocus = .title }
+                }
+                labeledField("Сумма, ₽") {
+                    TextField("0", text: Binding(
+                        get: { self.review?.amountText ?? "" },
+                        set: { livePhrase?.editedAmount = $0; error = nil }
+                    ))
+                    .accessibilityLabel("Сумма в рублях")
+                    .textFieldStyle(.plain)
+                    .keyboardType(.decimalPad)
+                    .monospacedDigit()
+                    .focused($detailFocus, equals: .amount)
+                    .compactFinanceField()
+                    .onTapGesture { detailFocus = .amount }
+                }
+            }
+            #else
             HStack(spacing: 7) {
                 TextField(kind == .transfer ? "Перевод" : "Название операции", text: Binding(get: { self.review?.title ?? "" }, set: {
                     livePhrase?.editedTitle = $0
@@ -246,10 +370,11 @@ struct QuickEntryView: View {
                     .frame(width: 105)
                     .onSubmit(submit)
             }
+            #endif
             if let message = review.message ?? (review.local.hasAmbiguousAmount && review.amount == nil
                                                  ? "Укажите сумму одной операции." : nil) {
                 Text(message)
-                    .font(.system(size: 11))
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 11))
                     .foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -257,25 +382,39 @@ struct QuickEntryView: View {
     }
 
     private var chatGPTControls: some View {
-        HStack {
+        FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
             if let runningRequest, runningRequest == interpretationRequest {
-                ProgressView().controlSize(.small)
-                Text("ChatGPT уточняет поля")
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("ChatGPT уточняет поля")
+                }
+            } else if FinanceLayout.isPhone && review?.model != nil {
+                Label("Поля уточнены с ChatGPT", systemImage: "checkmark")
             } else {
-                Button("Уточнить с ChatGPT") { manualRequest = UUID() }
-                    .financeLinkStyle()
-                    .disabled(review?.model != nil || phrase.count > 1_000)
-                    .help(chatGPTDataHint)
-                    .accessibilityHint(chatGPTDataHint)
-            }
-            Spacer()
-            Toggle("ChatGPT при вводе", isOn: $automaticChatGPT)
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                Button { manualRequest = UUID() } label: {
+                    Text("Уточнить с ChatGPT")
+                        .frame(minHeight: FinanceLayout.isPhone ? 44 : nil)
+                        .contentShape(.rect)
+                }
+                .financeLinkStyle()
+                .disabled(review?.model != nil || phrase.count > 1_000)
                 .help(chatGPTDataHint)
                 .accessibilityHint(chatGPTDataHint)
+            }
+            if !FinanceLayout.isPhone { Spacer() }
+            Toggle("ChatGPT при вводе", isOn: $automaticChatGPT)
+                .toggleStyle(.switch)
+                .controlSize(FinanceLayout.isPhone ? .regular : .small)
+                .frame(minHeight: FinanceLayout.isPhone ? 44 : nil)
+                .help(chatGPTDataHint)
+                .accessibilityHint(chatGPTDataHint)
+            #if os(iOS)
+            Text(chatGPTDataHint)
+                .font(.footnote)
+                .foregroundStyle(Palette.muted)
+            #endif
         }
-        .font(.system(size: 11))
+        .font(FinanceLayout.isPhone ? .body : .system(size: 11))
         .foregroundStyle(Palette.muted)
     }
 
@@ -285,25 +424,23 @@ struct QuickEntryView: View {
 
     @ViewBuilder
     private func metadataRow(_ parsed: QuickEntryParseResult) -> some View {
-        if FinanceLayout.isPhone {
-            VStack(spacing: 7) {
-                HStack(spacing: 7) {
-                    kindPicker.frame(width: 106)
-                    accountPicker(parsed)
-                }
-                HStack(spacing: 7) {
-                    categoryOrDestination(parsed)
-                    operationDatePicker
-                }
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 16) {
+            labeledField("Тип операции") { kindPicker }
+            labeledField(accountLabel) { accountPicker(parsed) }
+            if supportsCategory || kind == .transfer {
+                labeledField(kind == .transfer ? "Счёт зачисления" : "Категория") { categoryOrDestination(parsed) }
             }
-        } else {
-            HStack(spacing: 7) {
-                kindPicker.frame(width: 102)
-                accountPicker(parsed).frame(maxWidth: .infinity)
-                categoryOrDestination(parsed)
-                operationDatePicker.frame(width: 132)
-            }
+            labeledField("Дата операции") { operationDatePicker }
         }
+        #else
+        HStack(spacing: 7) {
+            kindPicker.frame(width: 102)
+            accountPicker(parsed).frame(maxWidth: .infinity)
+            categoryOrDestination(parsed)
+            operationDatePicker.frame(width: 132)
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -323,7 +460,7 @@ struct QuickEntryView: View {
                 error = nil
             }),
             quickDates: false,
-            onSelect: { inputFocused = true }
+            onSelect: finishSelection
         )
     }
 
@@ -334,7 +471,7 @@ struct QuickEntryView: View {
                 choseKind = true
                 setKind($0)
                 refreshLivePhrase()
-                inputFocused = true
+                finishSelection()
             }),
             choices: [
                 FinanceOption(.expense, title: "Расход", icon: "arrow.up.right", tint: Palette.negative),
@@ -355,7 +492,7 @@ struct QuickEntryView: View {
                     category = .explicit(selected)
                     if parsed.categoryQuery != nil { text = parsed.removingCommand(.category, preservingTrailingSpace: true) }
                     error = nil
-                    inputFocused = true
+                    finishSelection()
                 }
             ),
             choices: [FinanceOption<UUID?>(nil, title: "Без категории", icon: "tag")]
@@ -376,7 +513,7 @@ struct QuickEntryView: View {
 
     private func destinationPicker(_ parsed: QuickEntryParseResult) -> some View {
         FinanceSelect(
-            selection: Binding(get: { destinationID }, set: { chosenDestinationID = $0; error = nil; inputFocused = true }),
+            selection: Binding(get: { destinationID }, set: { chosenDestinationID = $0; error = nil; finishSelection() }),
             choices: accountOptions(accounts.filter { $0.id != sourceID(for: parsed) }),
             placeholder: "Куда перевести",
             label: "Счёт назначения"
@@ -387,56 +524,70 @@ struct QuickEntryView: View {
         options.map { FinanceOption(Optional($0.id), title: $0.name, icon: $0.icon, tint: Palette.color($0.color)) }
     }
 
+    private func finishSelection() {
+        #if os(iOS)
+        inputFocused = false
+        detailFocus = nil
+        #else
+        inputFocused = true
+        #endif
+    }
+
     private func suggestions(for command: QuickEntryCommand, parsed: QuickEntryParseResult) -> some View {
         let matches = pickerSuggestions(for: command, parsed: parsed)
         let selected = activeSuggestion(in: matches)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 2) {
-                    if matches.isEmpty {
-                        Text(command == .account ? "Счета не найдены" : supportsCategory ? "Категории не найдены" : "Выберите доход или расход для категории")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Palette.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                    }
+        let rows = VStack(spacing: 2) {
+            if matches.isEmpty {
+                Text(command == .account ? "Счета не найдены" : supportsCategory ? "Категории не найдены" : "Выберите доход или расход для категории")
+                    .font(FinanceLayout.isPhone ? .body : .system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
 
-                    ForEach(matches) { option in
-                        Button { chooseSuggestion(option, for: command, parsed: parsed) } label: {
-                            HStack(spacing: 8) {
-                                FinanceIcon(option.icon)
-                                    .foregroundStyle(option.tint)
-                                    .frame(width: 21)
-                                    .accessibilityHidden(true)
-                                Text(option.createsCategory ? "Создать «\(option.name)»" : option.name)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .font(.system(size: 12, weight: option.id == selected?.id ? .semibold : .medium))
-                            .padding(.horizontal, 8)
-                            .frame(height: 25)
-                            .background(option.id == selected?.id ? Palette.accent.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6))
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(option.id == selected?.id ? .isSelected : [])
-                        .id(option.id)
+            ForEach(matches) { option in
+                Button { chooseSuggestion(option, for: command, parsed: parsed) } label: {
+                    HStack(spacing: 8) {
+                        FinanceIcon(option.icon)
+                            .foregroundStyle(option.tint)
+                            .frame(width: FinanceLayout.isPhone ? 28 : 21)
+                            .accessibilityHidden(true)
+                        Text(option.createsCategory ? "Создать «\(option.name)»" : option.name)
+                            .lineLimit(FinanceLayout.isPhone ? nil : 1)
+                        Spacer(minLength: 0)
                     }
+                    .font(FinanceLayout.isPhone ? .body : .system(size: 12, weight: option.id == selected?.id ? .semibold : .medium))
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: FinanceLayout.isPhone ? 48 : 25)
+                    .background(option.id == selected?.id ? Palette.accent.opacity(0.14) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(.rect)
                 }
-                .padding(5)
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(option.id == selected?.id ? .isSelected : [])
+                .id(option.id)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: CGFloat(max(1, min(5, matches.count))) * 27 + 8)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 9))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(Palette.line)
-                    .allowsHitTesting(false)
+        }
+        .padding(FinanceLayout.isPhone ? 4 : 5)
+        return Group {
+            #if os(iOS)
+            rows
+            #else
+            ScrollViewReader { proxy in
+                ScrollView { rows }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: CGFloat(max(1, min(5, matches.count))) * 27 + 8)
+                    .onChange(of: selected?.id) { _, target in
+                        if let target { proxy.scrollTo(target) }
+                    }
             }
-            .onChange(of: selected?.id) { _, target in
-                if let target { proxy.scrollTo(target) }
-            }
+            #endif
+        }
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Palette.line)
+                .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(command == .account ? "Счета" : kind == .income ? "Категории доходов" : "Категории расходов")
@@ -444,7 +595,11 @@ struct QuickEntryView: View {
 
     private func distributionSection(_ parsed: QuickEntryParseResult) -> some View {
         let entryAmount = review == nil ? parsed.amount : review?.amount
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 7) {
+            #if os(iOS)
+            Toggle("Распределить доход", isOn: Binding(get: { distributes }, set: toggleDistribution))
+                .frame(minHeight: 44)
+            #else
             HStack(spacing: 7) {
                 Image(systemName: "arrow.branch").foregroundStyle(Palette.accent)
                 Text("Распределить доход")
@@ -457,8 +612,26 @@ struct QuickEntryView: View {
                     .tint(Palette.accent)
             }
             .frame(minHeight: 25)
+            #endif
 
             if distributes {
+                #if os(iOS)
+                allocationEditor
+                if let unused = unusedAllocationAccounts.first {
+                    Button {
+                        allocationRows.append(.init(accountID: unused.id))
+                    } label: {
+                        Label("Добавить счёт", systemImage: "plus")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .financeLinkStyle()
+                }
+                if !allocationRows.isEmpty {
+                    Toggle("Запомнить доли", isOn: $rememberAllocations)
+                        .frame(minHeight: 44)
+                }
+                #else
                 let rows = allocationEditor
                 ViewThatFits(in: .vertical) {
                     rows.fixedSize(horizontal: false, vertical: true)
@@ -491,11 +664,21 @@ struct QuickEntryView: View {
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
+                #endif
 
                 if let amount = entryAmount, let source = sourceID(for: parsed),
                    let allocations = parsedAllocations, !allocations.isEmpty {
                     let postings = Entry(kind: .income, title: "Доход", amount: amount,
                                          accountID: source, allocations: allocations).postings
+                    #if os(iOS)
+                    VStack(alignment: .leading, spacing: 8) {
+                        allocationPreview(postings)
+                    }
+                    .font(.subheadline.monospacedDigit())
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.raised, in: RoundedRectangle(cornerRadius: 8))
+                    #else
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { allocationPreview(postings) }
                         ScrollView(.horizontal) {
@@ -507,11 +690,12 @@ struct QuickEntryView: View {
                     .font(.system(size: 11, weight: .medium))
                     .padding(7)
                     .background(Palette.raised, in: RoundedRectangle(cornerRadius: 7))
+                    #endif
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, FinanceLayout.isPhone ? 12 : 10)
+        .padding(.vertical, FinanceLayout.isPhone ? 8 : 7)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 9))
         .overlay {
             RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line)
@@ -520,36 +704,50 @@ struct QuickEntryView: View {
     }
 
     private var allocationEditor: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: FinanceLayout.isPhone ? 16 : 5) {
             ForEach($allocationRows) { $row in
                 let otherAccounts = Set(allocationRows.filter { $0.id != row.id }.compactMap(\.accountID))
-                HStack(spacing: 7) {
+                FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 7, alignment: .center) {
                     FinanceSelect(
                         selection: $row.accountID,
                         choices: accountOptions(accounts.filter { !otherAccounts.contains($0.id) }),
                         placeholder: "Выберите счёт",
                         label: "Счёт распределения"
                     )
-                    HStack(spacing: 4) {
-                        TextField("0", text: $row.percent)
-                            .textFieldStyle(.plain)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                            .accessibilityLabel("Доля в процентах")
-                            .onSubmit(submit)
-                        Text("%").foregroundStyle(Palette.muted)
+                    HStack(spacing: FinanceLayout.isPhone ? 8 : 7) {
+                        HStack(spacing: 4) {
+                            if FinanceLayout.isPhone { Text("Доля").foregroundStyle(Palette.muted) }
+                            TextField("0", text: $row.percent)
+                                .textFieldStyle(.plain)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                                .accessibilityLabel("Доля в процентах")
+                                #if os(iOS)
+                                .keyboardType(.decimalPad)
+                                .focused($detailFocus, equals: .percent(row.id))
+                                #endif
+                                .onSubmit(submit)
+                            Text("%").foregroundStyle(Palette.muted)
+                        }
+                        .compactFinanceField()
+                        .frame(width: FinanceLayout.isPhone ? nil : 76)
+                        #if os(iOS)
+                        .onTapGesture { detailFocus = .percent(row.id) }
+                        #endif
+                        Button {
+                            allocationRows.removeAll { $0.id == row.id }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(Palette.muted)
+                                .frame(width: FinanceLayout.isPhone ? 44 : 27, height: FinanceLayout.isPhone ? 48 : 34)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Удалить долю")
+                        #if os(iOS)
+                        .font(.title3)
+                        #endif
                     }
-                    .compactFinanceField()
-                    .frame(width: 76)
-                    Button {
-                        allocationRows.removeAll { $0.id == row.id }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                            .foregroundStyle(Palette.muted)
-                            .frame(width: 27, height: 34)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Удалить долю")
                 }
             }
         }
@@ -561,13 +759,13 @@ struct QuickEntryView: View {
             if let account = accounts.first(where: { $0.id == posting.accountID }) {
                 Text("\(account.name) \(rub(posting.amount))")
                     .foregroundStyle(Palette.muted)
-                    .lineLimit(1)
+                    .lineLimit(FinanceLayout.isPhone ? nil : 1)
             }
         }
     }
 
     private var debtFields: some View {
-        FinanceLayout.rowOnDesktop(spacing: 7, alignment: .center) {
+        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 12 : 7, alignment: .center) {
             FinanceSegments(
                 selection: Binding(get: { debtDirection }, set: {
                     chosenDebtDirection = $0
@@ -590,7 +788,7 @@ struct QuickEntryView: View {
                     quickDates: false,
                     label: "Дата возврата",
                     placeholder: dueDate == nil ? "Дата возврата" : nil,
-                    onSelect: { inputFocused = true }
+                    onSelect: finishSelection
                 )
                 .frame(width: FinanceLayout.isPhone ? nil : 148)
                 if dueDate != nil {
@@ -601,10 +799,14 @@ struct QuickEntryView: View {
                     } label: {
                         Image(systemName: "xmark.circle")
                             .foregroundStyle(Palette.muted)
-                            .frame(width: 26, height: 34)
+                            .frame(width: FinanceLayout.isPhone ? 44 : 26, height: FinanceLayout.isPhone ? 48 : 34)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Очистить дату возврата")
+                    #if os(iOS)
+                    .font(.title3)
+                    #endif
                 }
             }
         }
@@ -775,7 +977,7 @@ struct QuickEntryView: View {
             text = parsed.removingCommand(.account, preservingTrailingSpace: true)
         }
         error = nil
-        inputFocused = true
+        finishSelection()
     }
 
     private func createCategory(named name: String, parsed: QuickEntryParseResult) {

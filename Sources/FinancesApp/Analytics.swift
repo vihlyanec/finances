@@ -26,7 +26,8 @@ struct AnalyticsScreen: View {
             .id(month)
 
             FinanceLayout.rowOnDesktop(spacing: 8) {
-                Text("Прогноз от сегодня").font(.system(size: 16, weight: .semibold))
+                Text("Прогноз от сегодня")
+                    .font(FinanceLayout.isPhone ? .headline : .system(size: 16, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 if !FinanceLayout.isPhone { Spacer() }
                 FinanceSegments(
@@ -36,7 +37,7 @@ struct AnalyticsScreen: View {
                 )
                 .frame(width: FinanceLayout.isPhone ? nil : 292)
             }
-            FinanceLayout.rowOnDesktop(spacing: 12) {
+            metrics {
                 riskMetric(
                     "Можно тратить в день",
                     value: rub(forecast.safeDaily),
@@ -72,18 +73,34 @@ struct AnalyticsScreen: View {
                     Text("Прошедшие дни отражают фактические операции, с сегодняшнего дня учитывается и план. Лимит дополнительно учитывает, сколько денег доступно прямо сейчас.")
                     Text("Просроченный разовый платёж учитывается сегодня. Для повторяющегося расхода прогноз добавляет остаток с последней прошедшей даты. Чтобы просроченное поступление снова появилось в прогнозе, перенесите его на ожидаемую дату.")
                 }
-                .font(.system(size: 12))
+                .font(FinanceLayout.isPhone ? .body : .system(size: 12))
                 .foregroundStyle(Palette.muted)
                 .padding(.top, 9)
             } label: {
                 Text("Как считается прогноз")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .headline : .system(size: 13, weight: .semibold))
+                    .frame(minHeight: FinanceLayout.isPhone ? 44 : nil)
             }
             .padding(.horizontal, 4)
         }
     }
 
+    @ViewBuilder
+    private func metrics<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        #if os(iOS)
+        FinanceCard {
+            VStack(alignment: .leading, spacing: 8, content: content)
+        }
+        #else
+        HStack(alignment: .top, spacing: 12, content: content)
+        #endif
+    }
+
     private func riskMetric(_ title: String, value: String, detail: String, icon: String, tint: Color) -> some View {
+        #if os(iOS)
+        MobileAmountRow(icon: icon, tint: tint, title: title, caption: detail,
+                        amount: value, amountColor: tint == Palette.negative ? tint : Palette.text)
+        #else
         FinanceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
@@ -105,6 +122,7 @@ struct AnalyticsScreen: View {
                     .lineLimit(1)
             }
         }
+        #endif
     }
 
     private func riskTable(_ forecast: Forecast) -> some View {
@@ -117,7 +135,7 @@ struct AnalyticsScreen: View {
                         Glyph("checkmark", size: 30)
                         Text("На этом горизонте плановых просадок не видно.")
                             .foregroundStyle(Palette.muted)
-                            .font(.system(size: 12))
+                            .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
@@ -137,6 +155,23 @@ struct AnalyticsScreen: View {
                   let balance = day.accountBalances[account.id] else { return nil }
             return "\(account.name) \(rub(balance))"
         }
+        #if os(iOS)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(shortDate(day.date)).font(.subheadline.weight(.medium))
+            Text(day.isShortfall ? "Не хватает \(rub(Money(clamping: -Int128(day.balance))))" : "Нужен перевод")
+                .font(.headline)
+                .foregroundStyle(day.isShortfall ? Palette.negative : Palette.amber)
+            if !accounts.isEmpty {
+                Text(accounts.joined(separator: "\n"))
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.muted)
+            }
+        }
+        .monospacedDigit()
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        #else
         return HStack(spacing: 10) {
             Glyph(day.isShortfall ? "exclamationmark.triangle" : "arrow.left.arrow.right", tint: day.isShortfall ? Palette.negative : Palette.amber, size: 25)
             Text(shortDate(day.date))
@@ -154,6 +189,7 @@ struct AnalyticsScreen: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+        #endif
     }
 
     private func expenseBreakdown(month: Date, now: Date) -> some View {
@@ -180,11 +216,21 @@ struct AnalyticsScreen: View {
                 } else {
                     ForEach(totals, id: \.0) { _, category, amount in
                         let color = category.map { Palette.color($0.color) } ?? Palette.muted
+                        #if os(iOS)
+                        VStack(alignment: .leading, spacing: 0) {
+                            MobileAmountRow(icon: category?.icon ?? "tag", tint: color,
+                                            title: category?.name ?? "Без категории", amount: rub(amount))
+                            ProgressView(value: Double(amount), total: Double(max(1, total)))
+                                .tint(Palette.accent)
+                                .padding(.leading, 52)
+                                .accessibilityHidden(true)
+                        }
+                        #else
                         HStack(spacing: 11) {
                             Glyph(category?.icon ?? "tag", tint: color, size: 31)
                             Text(category?.name ?? "Без категории")
                                 .font(.system(size: 12, weight: .medium))
-                                .frame(width: FinanceLayout.isPhone ? 108 : 136, alignment: .leading)
+                                .frame(width: 136, alignment: .leading)
                                 .lineLimit(1)
                             GeometryReader { proxy in
                                 Capsule()
@@ -197,9 +243,10 @@ struct AnalyticsScreen: View {
                             Text(rub(amount))
                                 .font(.system(size: 12, weight: .semibold))
                                 .monospacedDigit()
-                                .frame(width: FinanceLayout.isPhone ? 86 : 116, alignment: .trailing)
+                                .frame(width: 116, alignment: .trailing)
                         }
                         .accessibilityElement(children: .combine)
+                        #endif
                     }
                 }
             }
@@ -272,11 +319,12 @@ struct ForecastChart: View {
                 FinanceLayout.rowOnDesktop(spacing: 8) {
                     SectionHeading("Хватит ли денег", subtitle: month.subtitle)
                     if !FinanceLayout.isPhone { Spacer(minLength: 8) }
-                    HStack(spacing: 5) {
+                    HStack(spacing: FinanceLayout.isPhone ? 8 : 5) {
                         pagerButton(-1, previous: "Предыдущий месяц", next: "Следующий месяц") { month.shift(-1) }
                         Text(monthTitle(month.start))
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(minWidth: 113)
+                            .font(FinanceLayout.isPhone ? .headline : .system(size: 12, weight: .semibold))
+                            .multilineTextAlignment(.center)
+                            .frame(minWidth: FinanceLayout.isPhone ? nil : 113, maxWidth: FinanceLayout.isPhone ? .infinity : nil)
                             .accessibilityAddTraits(.isHeader)
                         pagerButton(1, previous: "Предыдущий месяц", next: "Следующий месяц") { month.shift(1) }
                     }
@@ -289,6 +337,22 @@ struct ForecastChart: View {
                 }
             }
         } else {
+            #if os(iOS)
+            if let open {
+                Button(action: open) {
+                    HStack(spacing: 12) {
+                        SectionHeading("Прогноз остатка", subtitle: "Доступные деньги на 30 дней")
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").foregroundStyle(Palette.accent)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(RowHighlightStyle())
+                .accessibilityHint("Открыть аналитику")
+            } else {
+                SectionHeading("Прогноз остатка", subtitle: "Доступные деньги с учётом плана")
+            }
+            #else
             HStack(alignment: .top) {
                 SectionHeading("Прогноз остатка", subtitle: "Доступные деньги с учётом плана")
                 Spacer(minLength: 5)
@@ -297,6 +361,7 @@ struct ForecastChart: View {
                         .buttonStyle(FinanceButtonStyle())
                 }
             }
+            #endif
         }
     }
 
@@ -312,10 +377,10 @@ struct ForecastChart: View {
         .chartYScale(domain: chartRange)
         .chartXAxis {
             AxisMarks(values: tickDates) { value in
-                AxisValueLabel {
+                AxisValueLabel(anchor: tickAnchor(value.as(Date.self))) {
                     if let date = value.as(Date.self) {
                         let label = month == nil ? shortDate(date) : String(Calendar.current.component(.day, from: date))
-                        Text(label).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                        Text(label).font(FinanceLayout.isPhone ? .caption : .system(size: 10)).foregroundStyle(Palette.muted)
                     }
                 }
             }
@@ -326,7 +391,7 @@ struct ForecastChart: View {
                     .foregroundStyle(Palette.line)
                 AxisValueLabel {
                     if let number = value.as(Double.self) {
-                        Text(axisAmount(number)).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                        Text(axisAmount(number)).font(FinanceLayout.isPhone ? .caption : .system(size: 10)).foregroundStyle(Palette.muted)
                     }
                 }
             }
@@ -369,6 +434,13 @@ struct ForecastChart: View {
         .accessibilityLabel(month == nil ? "График прогнозируемого остатка по дням" : "Начальный остаток с доходами и накопленные расходы")
     }
 
+    private func tickAnchor(_ date: Date?) -> UnitPoint? {
+        guard FinanceLayout.isPhone, month == nil, let date else { return nil }
+        if date == timeline.first { return .topLeading }
+        if date == timeline.last { return .topTrailing }
+        return .top
+    }
+
     private func date(at point: CGPoint, in frame: CGRect, proxy: ChartProxy) -> Date? {
         guard frame.contains(point) else { return nil }
         if let markers = month?.curve.markers {
@@ -376,7 +448,7 @@ struct ForecastChart: View {
             for marker in markers {
                 if let x = proxy.position(forX: marker.point.date),
                    let y = proxy.position(forY: marker.point.funds),
-                   hypot(x - localPoint.x, y - localPoint.y) <= 10 {
+                   hypot(x - localPoint.x, y - localPoint.y) <= (FinanceLayout.isPhone ? 20 : 10) {
                     return marker.day.plotDate
                 }
             }
@@ -486,7 +558,7 @@ struct ForecastChart: View {
             .frame(width: 18, height: 4)
             .accessibilityHidden(true)
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(FinanceLayout.isPhone ? .footnote : .system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.muted)
         }
     }
@@ -497,13 +569,40 @@ struct ForecastChart: View {
             if let month, let day = month.days.first(where: { $0.plotDate == date }) {
                 monthDaySummary(day)
             } else {
+                #if os(iOS)
+                if let day = forecast?.days.first(where: { $0.date == date }) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(fullDate(day.date))
+                                .font(.subheadline.weight(.medium))
+                            Spacer(minLength: 0)
+                            dayPager(from: date)
+                        }
+                        Text(rub(day.balance))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(day.isShortfall ? Palette.negative : Palette.text)
+                        if day.income != 0 {
+                            Label(signedRub(day.income), systemImage: "arrow.down.left")
+                                .foregroundStyle(Palette.positive)
+                        }
+                        if day.expense != 0 {
+                            Label(signedRub(-day.expense), systemImage: "arrow.up.right")
+                                .foregroundStyle(Palette.negative)
+                        }
+                        if day.income == 0 && day.expense == 0 {
+                            Text("Без движений в плане").foregroundStyle(Palette.muted)
+                        }
+                    }
+                }
+                #else
                 HStack(spacing: 8) {
                     if let day = forecast?.days.first(where: { $0.date == date }) { balanceSummary(day) }
                     dayPager(from: date)
                 }
+                #endif
             }
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11, weight: .medium))
         .monospacedDigit()
         .padding(.horizontal, 10)
         .padding(.vertical, month == nil ? 6 : 8)
@@ -511,29 +610,29 @@ struct ForecastChart: View {
     }
 
     private func monthDaySummary(_ day: MonthlyCashFlowDay) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 7) {
             HStack {
                 Text(fullDate(day.date))
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 12, weight: .semibold))
                 Spacer(minLength: 5)
                 dayPager(from: day.plotDate)
             }
 
             if day.shortfall > 0 {
                 Label("Не хватает \(rub(day.shortfall))", systemImage: "exclamationmark.circle")
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .title3.weight(.semibold) : .system(size: 19, weight: .semibold))
                     .foregroundStyle(Palette.negative)
             } else {
                 Text("Остаток \(rub(day.balance))")
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .title3.weight(.semibold) : .system(size: 19, weight: .semibold))
                 if day.accountShortfall > 0 {
                     Label("Нужен перевод \(rub(day.accountShortfall))", systemImage: "arrow.left.arrow.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 12, weight: .semibold))
                         .foregroundStyle(Palette.amber)
                 }
             }
 
-            HStack(alignment: .top, spacing: 8) {
+            FinanceLayout.rowOnDesktop(spacing: 8) {
                 cumulativeMetric(Self.fundsTitle, amount: day.fundsTotal, tint: Palette.positive)
                 cumulativeMetric(Self.outflowsTitle, amount: day.outflowTotal, tint: Palette.accent)
             }
@@ -541,6 +640,20 @@ struct ForecastChart: View {
     }
 
     private func cumulativeMetric(_ title: String, amount: Money, tint: Color) -> some View {
+        #if os(iOS)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(title).foregroundStyle(Palette.muted)
+                Spacer(minLength: 0)
+                Text(rub(amount)).font(.body.weight(.medium)).foregroundStyle(tint)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).foregroundStyle(Palette.muted)
+                Text(rub(amount)).font(.body.weight(.medium)).foregroundStyle(tint)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        #else
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .foregroundStyle(Palette.muted)
@@ -553,13 +666,15 @@ struct ForecastChart: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
+        #endif
     }
 
     private func dayPager(from date: Date?) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: FinanceLayout.isPhone ? 4 : 3) {
             stepButton(-1, from: date)
             stepButton(1, from: date)
         }
+        .fixedSize()
     }
 
     @ViewBuilder
@@ -610,8 +725,12 @@ struct ForecastChart: View {
         let label = direction < 0 ? previous : next
         return Button(action: action) {
             Image(systemName: direction < 0 ? "chevron.left" : "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .frame(width: 24, height: 25)
+                .font(FinanceLayout.isPhone ? .body.weight(.semibold) : .system(size: 10, weight: .semibold))
+                .frame(width: FinanceLayout.isPhone ? 44 : 24, height: FinanceLayout.isPhone ? 44 : 25)
+                .contentShape(.rect)
+                #if os(iOS)
+                .foregroundStyle(Palette.accent)
+                #endif
         }
         .buttonStyle(RowHighlightStyle())
         .accessibilityLabel(label)
@@ -656,6 +775,7 @@ struct ForecastChart: View {
         if month != nil {
             return stride(from: 0, to: last, by: 7).map { timeline[$0] }
         }
+        if FinanceLayout.isPhone { return [0, last / 2, last].map { timeline[$0] } }
         return [0, last / 4, last / 2, last * 3 / 4, last].map { timeline[$0] }
     }
 

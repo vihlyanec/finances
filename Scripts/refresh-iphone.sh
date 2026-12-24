@@ -6,18 +6,31 @@ umask 077
 project="$(cd "$(dirname "$0")/.." && pwd -P)"
 bundle="local.vihlyanec.finances.dev"
 action="${1:---help}"
+location="$HOME/Library/Application Support/Finances/iPhoneRefresh"
+job="$HOME/Library/LaunchAgents/local.vihlyanec.finances.iphone-refresh.plist"
 
 if [[ "$action" == --help ]]; then
     cat <<'HELP'
-Использование: refresh-iphone.sh КОМАНДА TEAM_ID DEVICE_UDID [ПАПКА_СОСТОЯНИЯ]
+Для настроенного задания на Mac:
+
+  --status        Показать срок подписи и результат последней попытки.
+  --retry         Повторить продление сейчас из сохранённой версии приложения.
+
+Для проекта: refresh-iphone.sh КОМАНДА TEAM_ID DEVICE_UDID [ПАПКА_СОСТОЯНИЯ]
 
   --install-now   Собрать и обновить «Финансы» на iPhone.
   --build-only    Собрать подписанное приложение для установки позже.
   --install-built Установить последнюю проверенную сборку без пересборки.
   --refresh       Попробовать обновить подпись, когда до её окончания осталось 48 часов.
-  --status        Показать срок установленной подписи и результат последней попытки.
 HELP
     exit 0
+fi
+
+if [[ "$action" == --retry && $# == 1 ]]; then
+    team="$(/usr/bin/plutil -extract ProgramArguments.3 raw -o - "$job")"
+    device="$(/usr/bin/plutil -extract ProgramArguments.4 raw -o - "$job")"
+    export FINANCES_RETRY_NOW=1
+    exec /bin/bash "$location/Project/Scripts/refresh-iphone.sh" --refresh "$team" "$device" "$location/State"
 fi
 
 already_locked=false
@@ -34,7 +47,9 @@ case "$action" in
     --install-now|--build-only|--install-built|--refresh|--status) ;;
     *) printf 'Неизвестная команда. Запусти с --help.\n' >&2; exit 64 ;;
 esac
-if [[ ! "$team" =~ ^[A-Z0-9]{10}$ || ! "$device" =~ ^[A-Fa-f0-9-]{24,40}$ || "$state" != /* ]]; then
+if [[ "$action" == --status && $# == 1 ]]; then
+    state="$location/State"
+elif [[ ! "$team" =~ ^[A-Z0-9]{10}$ || ! "$device" =~ ^[A-Fa-f0-9-]{24,40}$ || "$state" != /* ]]; then
     printf 'Нужны Team ID из Xcode, UDID iPhone и абсолютный путь к папке состояния.\n' >&2
     exit 64
 fi
@@ -43,9 +58,15 @@ expiry_file="$state/installed-expiry.txt"
 status_file="$state/last-status.txt"
 built_expiry_file="$state/built-expiry.txt"
 attempt_file="$state/last-build-attempt.txt"
+epoch() {
+    /bin/date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" '+%s'
+}
+
 if [[ "$action" == --status ]]; then
-    if [[ -r "$expiry_file" ]]; then
-        printf 'Истечение подписи (UTC): %s\n' "$(<"$expiry_file")"
+    if [[ -r "$expiry_file" ]] && expiry="$(epoch "$(<"$expiry_file")")"; then
+        description='Подпись действует до'
+        if (( expiry <= $(/bin/date +%s) )); then description='Срок подписи истёк'; fi
+        printf '%s %s\n' "$description" "$(/bin/date -r "$expiry" '+%d.%m.%Y %H:%M %Z')"
     else
         printf 'Нет подтверждённой установки.\n'
     fi
@@ -64,13 +85,33 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]
 fi
 
 report() {
-    local message="$1"
+    local message="$1" reason="${2:-}" last=0 notice title
     printf '%s %s\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S %z')" "$message" > "$status_file"
-    if [[ "$action" != --refresh ]]; then printf '%s\n' "$message" >&2; fi
-}
-
-epoch() {
-    /bin/date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" '+%s'
+    if [[ "$action" != --refresh || "${FINANCES_RETRY_NOW:-}" == 1 ]]; then
+        printf '%s\n' "$message" >&2
+        return 0
+    fi
+    [[ -n "$reason" ]] || return 0
+    # Give the phone time to reconnect on its own before asking for help.
+    if [[ "$reason" == device ]] && (( previous_expiry - now > 86400 )); then return 0; fi
+    notice="$state/notified-$reason.txt"
+    if [[ -s "$notice" ]]; then last="$(<"$notice")"; fi
+    if [[ "$last" =~ ^[0-9]+$ ]] && (( now >= last && now - last < 86400 )); then return 0; fi
+    title='Финансы на iPhone'
+    if (( previous_expiry > now )); then
+        title+=" · до $(/bin/date -r "$previous_expiry" '+%d.%m %H:%M')"
+    elif (( previous_expiry > 0 )); then
+        title+=' · подпись истекла'
+    fi
+    if /usr/bin/osascript - "$title" "$message" <<'APPLESCRIPT'
+on run argv
+    display notification (item 2 of argv) with title (item 1 of argv)
+end run
+APPLESCRIPT
+    then
+        printf '%s\n' "$now" > "$notice"
+    fi
+    return 0
 }
 
 device_ready() {
@@ -91,7 +132,8 @@ now="$(/bin/date '+%s')"
 previous_expiry=0
 if [[ -r "$expiry_file" ]]; then
     if ! previous_expiry="$(epoch "$(<"$expiry_file")")"; then
-        report 'Не читается дата последней установки. Нужна проверка состояния.'
+        previous_expiry=0
+        report 'Не читается дата последней установки. Проверь файл installed-expiry.txt.' state
         exit 1
     fi
 fi
@@ -113,22 +155,12 @@ elif [[ "$action" == --refresh && -s "$built_expiry_file" && -r "$app/embedded.m
     fi
 fi
 
-if [[ "$action" == --refresh ]]; then
-    if [[ "$reuse_build" == true ]] && ! device_ready; then
-        report 'Сборка готова. Установка ждёт доступный iPhone, разблокированный хотя бы раз после перезапуска.'
-        exit 0
-    fi
-    if [[ "$reuse_build" == false ]] && (( previous_expiry == 0 )); then
-        report 'Сначала нужна проверенная сборка из проекта.'
-        exit 0
-    fi
-fi
-
 if [[ "$reuse_build" == false ]]; then
-    if [[ "$action" == --refresh && -s "$attempt_file" ]]; then
-        read -r last_attempt < "$attempt_file"
-        if [[ "$last_attempt" =~ ^[0-9]+$ ]] && (( now - last_attempt < 60 * 60 )); then
-            report 'Повторю запрос новой подписи после паузы.'
+    if [[ "$action" == --refresh && "${FINANCES_RETRY_NOW:-}" != 1 && -s "$attempt_file" &&
+          ! "$project/Scripts/refresh-iphone.sh" -nt "$attempt_file" ]]; then
+        last_attempt="$(<"$attempt_file")"
+        if [[ "$last_attempt" =~ ^[0-9]+$ ]] && (( now >= last_attempt && now - last_attempt < 3600 )); then
+            # Leave the actionable error visible between build attempts.
             exit 0
         fi
     fi
@@ -140,7 +172,7 @@ if [[ "$reuse_build" == false ]]; then
     stage="$(/usr/bin/mktemp -d "${TMPDIR:-/private/tmp}/finances-iphone-signing.XXXXXX")"
     trap '/bin/mv "$stage" "$archive/"' EXIT
     mkdir -p "$stage/Finances.xcodeproj/xcshareddata/xcschemes"
-    /bin/cp -R "$project/Sources" "$project/Resources" "$project/Tests" "$stage/"
+    /bin/cp -cR "$project/Sources" "$project/Resources" "$project/Tests" "$stage/"
     /bin/cp "$project/Package.swift" "$stage/"
     /bin/cp "$project/Finances.xcodeproj/xcshareddata/xcschemes/FinancesiPhone.xcscheme" \
         "$stage/Finances.xcodeproj/xcshareddata/xcschemes/"
@@ -173,17 +205,24 @@ PY
     if /usr/bin/plutil -type FinanceCloudSyncAvailable "$info" >/dev/null 2>&1; then
         /usr/bin/plutil -replace FinanceCloudSyncAvailable -bool NO "$info"
     fi
+fi
 
+build_app() {
     if ! /usr/bin/xcodebuild -project "$stage/Finances.xcodeproj" -scheme FinancesiPhone \
         -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$state/DerivedData" \
         -allowProvisioningUpdates build > "$state/build.log" 2>&1; then
-        report "Xcode не собрал подписанное приложение. Подробности в $state/build.log"
+        if /usr/bin/grep -Eiq 'No Accounts:|No account for team|session has expired|authentication credentials|log in again' "$state/build.log"; then
+            report 'В Xcode открой Settings → Apple Accounts и войди в прежнюю учётную запись Apple.' account
+        else
+            report 'Xcode не смог собрать приложение. Проверь ошибку в журнале build.log.' build
+        fi
         exit 1
     fi
-fi
+}
 
-if ! expiry="$(/usr/bin/security cms -D -i "$app/embedded.mobileprovision" 2> "$state/signing.log" | \
-    /usr/bin/python3 -c '
+verify_app() {
+    if ! expiry="$(/usr/bin/security cms -D -i "$app/embedded.mobileprovision" 2> "$state/signing.log" | \
+        /usr/bin/python3 -c '
 import plistlib
 import sys
 
@@ -196,18 +235,44 @@ if (profile["Entitlements"]["application-identifier"] != expected
     sys.exit("Профиль выпущен для другой сборки, команды или устройства.")
 print(profile["ExpirationDate"].strftime("%Y-%m-%dT%H:%M:%SZ"))
 ' "$team" "$bundle" "$device" 2>> "$state/signing.log")" || \
-    ! /usr/bin/codesign --verify --deep --strict "$app" >> "$state/signing.log" 2>&1 || \
-    ! identity="$(/usr/bin/codesign -d --verbose=4 "$app" 2>&1)" || \
-    ! /usr/bin/grep -Fxq "Identifier=$bundle" <<< "$identity" || \
-    ! /usr/bin/grep -Fxq "TeamIdentifier=$team" <<< "$identity"; then
-    : > "$built_expiry_file"
-    report "Не прошла проверка подписи. Подробности в $state/signing.log"
-    exit 1
+        ! /usr/bin/codesign --verify --deep --strict "$app" >> "$state/signing.log" 2>&1 || \
+        ! identity="$(/usr/bin/codesign -d --verbose=4 "$app" 2>&1)" || \
+        ! /usr/bin/grep -Fxq "Identifier=$bundle" <<< "$identity" || \
+        ! /usr/bin/grep -Fxq "TeamIdentifier=$team" <<< "$identity"; then
+        : > "$built_expiry_file"
+        report 'Подпись не прошла проверку. Подробности в журнале signing.log.' signing
+        exit 1
+    fi
+    new_expiry="$(epoch "$expiry")"
+}
+
+if [[ "$reuse_build" == false ]]; then build_app; fi
+verify_app
+
+# Xcode can reuse an eligible profile instead of requesting an extension.
+# Retry once without the exact profile just verified. Never overwrite a new
+# profile that Xcode puts in its place, even if the second build fails.
+if [[ "$action" == --refresh && "$reuse_build" == false ]] && (( new_expiry <= previous_expiry )); then
+    for cached in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision \
+                  "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision; do
+        [[ -f "$cached" && ! -L "$cached" ]] || continue
+        /usr/bin/cmp -s "$cached" "$app/embedded.mobileprovision" || continue
+        saved="$stage/original.mobileprovision"
+        restore_profile() {
+            if [[ -f "$saved" ]]; then /bin/mv -n "$saved" "$cached"; fi
+        }
+        trap 'restore_profile; /bin/mv "$stage" "$archive/"' EXIT
+        /bin/mv "$cached" "$saved"
+        build_app
+        restore_profile
+        trap '/bin/mv "$stage" "$archive/"' EXIT
+        verify_app
+        break
+    done
 fi
 
-new_expiry="$(epoch "$expiry")"
 if (( new_expiry <= $(/bin/date '+%s') )); then
-    report 'Xcode вернул просроченный профиль. Сборку не устанавливаю.'
+    report 'Xcode вернул просроченный профиль. Проверь учётную запись в Xcode.' signing
     exit 1
 fi
 printf '%s\n' "$expiry" > "$built_expiry_file"
@@ -219,12 +284,12 @@ if [[ "$action" == --build-only ]]; then
 fi
 
 if [[ "$action" == --refresh ]] && (( new_expiry <= previous_expiry )); then
-    report 'Xcode пока вернул прежний профиль. Повторю при следующем запуске.'
+    report 'Xcode вернул прежний профиль. Проверь учётную запись в Xcode → Settings → Apple Accounts.' profile
     exit 0
 fi
 
 if ! device_ready; then
-    report 'Сборка готова. Установка ждёт доступный iPhone, разблокированный хотя бы раз после перезапуска.'
+    report 'Сборка готова. Подключи iPhone к Mac и разблокируй его для установки.' device
     if [[ "$action" == --refresh ]]; then exit 0; fi
     exit 75
 fi
@@ -232,11 +297,11 @@ fi
 if ! /usr/bin/xcrun devicectl device install app --device "$device" --timeout 90 "$app" \
     > "$state/install.log" 2>&1; then
     if /usr/bin/grep -Fq 'com.apple.dt.CoreDeviceError error 10003' "$state/install.log"; then
-        report 'Xcode ждёт разблокировки iPhone перед установкой.'
+        report 'Разблокируй iPhone, чтобы Xcode установил обновление.' device
         if [[ "$action" == --refresh ]]; then exit 0; fi
         exit 75
     fi
-    report "iPhone не подтвердил установку. Подробности в $state/install.log"
+    report 'iPhone не подтвердил установку. Подключи его кабелем и проверь журнал install.log.' install
     exit 1
 fi
 

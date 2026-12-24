@@ -70,6 +70,17 @@ struct LibraryForm: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        PhoneEditorForm(title: sheet.heading, submitTitle: sheet.isReconciliation ? "Сверить" : "Сохранить",
+                        issue: $error, submit: submit) {
+            formFields
+        }
+        .onChange(of: draft.date) { _, newDate in
+            if case .debt = sheet, draft.dueDate < Calendar.current.startOfDay(for: newDate) {
+                draft.dueDate = newDate
+            }
+        }
+        #else
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Glyph(sheet.symbol, size: 30)
@@ -101,10 +112,10 @@ struct LibraryForm: View {
                 ScrollView {
                     formFields
                 }
-                .frame(maxHeight: FinanceLayout.isPhone ? nil : 365)
+                .frame(maxHeight: 365)
                 .defaultScrollAnchor(.top)
             }
-            .frame(maxHeight: FinanceLayout.isPhone ? nil : 365)
+            .frame(maxHeight: 365)
 
             Divider().overlay(Palette.line)
             VStack(alignment: .leading, spacing: 10) {
@@ -132,6 +143,7 @@ struct LibraryForm: View {
         .onAppear {
             focusName = sheet.hasName
         }
+        #endif
     }
 
     private var formFields: some View {
@@ -145,8 +157,10 @@ struct LibraryForm: View {
             case .category(let category): categoryFields(category)
             }
         }
+        #if os(macOS)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        #endif
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -156,7 +170,7 @@ struct LibraryForm: View {
         } set: { value in
             draft.freeBalanceChoice = value
         }
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             nameField("Название", placeholder: "Например, Резерв")
             FinanceSegments(
                 selection: $draft.isSpendable,
@@ -164,17 +178,15 @@ struct LibraryForm: View {
                 label: "Назначение"
             )
             Toggle("Учитывать в свободном остатке", isOn: includedInFreeBalance)
-                .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .editorSwitch()
                 .help("Включать положительный остаток в прогноз и расчёт лимита трат.")
             if account == nil {
-                amountField("Текущий остаток", value: $draft.amount)
+                amountField("Текущий остаток", value: $draft.amount, allowsNegative: true)
             }
             appearanceField(symbols: ["wallet.bifold", "creditcard", "building.columns", "banknote", "tray.full", "shield", "lock", "suitcase", "gift", "house"])
             FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
                 Toggle("Начислять проценты ежедневно", isOn: $draft.accruesDaily)
-                    .toggleStyle(.switch)
-                    .tint(Palette.accent)
+                    .editorSwitch()
                 if !FinanceLayout.isPhone { Spacer() }
                 amountField("Ставка, % годовых", value: $draft.rate, currency: "%")
                     .frame(width: FinanceLayout.isPhone ? nil : 132)
@@ -184,15 +196,15 @@ struct LibraryForm: View {
 
     private func reconcileFields(_ account: Account) -> some View {
         let current = store.book.balance(for: account.id)
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             balancePanel(account.name, label: "Остаток в приложении", value: rub(current, decimals: true), symbol: account.icon)
-            amountField("Фактический остаток", value: $draft.amount)
+            amountField("Фактический остаток", value: $draft.amount, allowsNegative: true)
             notesField
             if let difference = readMoney(draft.amount, allowNegative: true)?.subtractingReportingOverflow(current),
                !difference.overflow {
                 let revision = difference.partialValue
                 Text(revision == 0 ? "Остатки совпадают." : "В историю добавится корректировка на \(signedRub(revision)).")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 12, weight: .medium))
                     .foregroundStyle(Palette.accent)
             }
         }
@@ -200,9 +212,9 @@ struct LibraryForm: View {
 
     private func goalFields(_ goal: Goal?) -> some View {
         let dedicated = store.book.accounts.first { $0.id == goal?.savingsAccountID }
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             nameField("Название", placeholder: "Например, Отпуск")
-            HStack(alignment: .top, spacing: 12) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 16 : 12) {
                 amountField("Сколько нужно", value: $draft.amount)
                 if dedicated == nil && draft.accountID == nil {
                     amountField("Уже накоплено", value: $draft.secondAmount)
@@ -219,7 +231,7 @@ struct LibraryForm: View {
             }
             if dedicated == nil, let accountID = draft.accountID {
                 Text("На привязанном счёте · \(rub(store.book.balance(for: accountID)))")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 11)).foregroundStyle(Palette.muted)
             }
             dateToggle("Добавить срок", date: $draft.dueDate)
             appearanceField(symbols: ["target", "airplane", "house", "car", "laptopcomputer", "graduationcap", "heart", "camera", "gift", "figure.hiking"])
@@ -228,15 +240,22 @@ struct LibraryForm: View {
 
     private func debtFields(_ debt: Debt?) -> some View {
         let locked = debt.map { value in store.book.entries.contains { $0.debtID == value.id } } ?? false
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             FinanceSegments(
                 selection: $draft.direction,
                 choices: [FinanceOption(.owedToMe, title: "Дал в долг"), FinanceOption(.iOwe, title: "Взял в долг")],
                 label: "Направление"
             )
             .disabled(locked)
+            #if os(iOS)
+            if locked {
+                Text("Направление нельзя изменить, пока есть операции по долгу.")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.muted)
+            }
+            #endif
             nameField("Кто и за что", placeholder: "Например, Алексей · техника")
-            HStack(alignment: .top, spacing: 12) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 16 : 12) {
                 amountField("Первоначальная сумма", value: $draft.amount)
                 dateField("Дата займа", value: $draft.date)
             }
@@ -245,8 +264,7 @@ struct LibraryForm: View {
             if originalPrincipal == nil {
                 Toggle(draft.direction == .owedToMe ? "Списать сумму займа со счёта" : "Зачислить сумму займа на счёт",
                        isOn: principalRecording)
-                    .toggleStyle(.switch)
-                    .tint(Palette.accent)
+                    .editorSwitch()
             }
             if draft.recordPrincipal {
                 accountPicker(draft.direction == .owedToMe ? "Счёт списания займа" : "Счёт зачисления займа",
@@ -254,7 +272,7 @@ struct LibraryForm: View {
             }
             if draft.accountID != nil && draft.hasDueDate {
                 Text("Остаток долга появится в прогнозе к указанной дате.")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    .font(FinanceLayout.isPhone ? .footnote : .system(size: 11)).foregroundStyle(Palette.muted)
             }
             notesField
         }
@@ -274,9 +292,9 @@ struct LibraryForm: View {
 
     private func paymentFields(_ debt: Debt) -> some View {
         let remaining = store.book.remaining(for: debt)
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             balancePanel(debt.name, label: "Осталось вернуть", value: rub(remaining), symbol: "person.2")
-            HStack(alignment: .top, spacing: 12) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 16 : 12) {
                 amountField("Сумма возврата", value: $draft.amount)
                 dateField("Дата операции", value: $draft.date)
             }
@@ -284,7 +302,7 @@ struct LibraryForm: View {
             notesField
             if let amount = readMoney(draft.amount), amount > 0 && amount <= remaining {
                 Text("После возврата останется \(rub(remaining - amount)).")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 12, weight: .medium))
                     .foregroundStyle(Palette.accent)
             }
         }
@@ -294,13 +312,20 @@ struct LibraryForm: View {
         let used = category.map { value in
             store.book.entries.contains { $0.categoryID == value.id } || store.book.plans.contains { $0.categoryID == value.id }
         } ?? false
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 9) {
             FinanceSegments(
                 selection: $draft.kind,
                 choices: [FinanceOption(.expense, title: "Расходы"), FinanceOption(.income, title: "Доходы")],
                 label: "Вид операции"
             )
             .disabled(used)
+            #if os(iOS)
+            if used {
+                Text("Вид категории нельзя изменить, пока она используется в операциях или планах.")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.muted)
+            }
+            #endif
             nameField("Название", placeholder: "Например, Транспорт")
             colorChoices
             categoryEmojiPicker
@@ -309,16 +334,24 @@ struct LibraryForm: View {
 
     private func nameField(_ title: String, placeholder: String) -> some View {
         fieldWrap(title) {
+            #if os(iOS)
+            PhoneEditorInput(label: title, placeholder: placeholder, text: $draft.name)
+            #else
             TextField(placeholder, text: $draft.name)
                 .textFieldStyle(.plain)
                 .compactFinanceField()
                 .focused($focusName)
                 .accessibilityLabel(title)
+            #endif
         }
     }
 
-    private func amountField(_ title: String, value: Binding<String>, currency: String = "₽") -> some View {
+    private func amountField(_ title: String, value: Binding<String>, currency: String = "₽",
+                             allowsNegative: Bool = false) -> some View {
         fieldWrap(title) {
+            #if os(iOS)
+            PhoneEditorInput(label: title, placeholder: "0", text: value, unit: currency, allowsNegative: allowsNegative)
+            #else
             HStack(spacing: 8) {
                 TextField("0", text: value)
                     .textFieldStyle(.plain)
@@ -327,27 +360,50 @@ struct LibraryForm: View {
                 Text(currency).foregroundStyle(Palette.muted)
             }
             .compactFinanceField()
+            #endif
         }
     }
 
     private func dateField(_ title: String, value: Binding<Date>) -> some View {
         fieldWrap(title) {
-            FinanceDateField(selection: value, quickDates: false, label: title)
+            FinanceDateField(selection: value, range: dateRange, quickDates: false, label: title)
         }
+    }
+
+    private var dateRange: ClosedRange<Date>? {
+        #if os(iOS)
+        switch sheet {
+        case .debtPayment(let debt):
+            let start = Calendar.current.startOfDay(for: debt.date)
+            let today = Date.now
+            return start <= today ? start...today : nil
+        case .debt where draft.recordPrincipal:
+            return Date.distantPast...Date.now
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    private var dueDateRange: ClosedRange<Date>? {
+        if FinanceLayout.isPhone, case .debt = sheet {
+            return Calendar.current.startOfDay(for: draft.date)...Date.distantFuture
+        }
+        return nil
     }
 
     private func dateToggle(_ title: String, date: Binding<Date>) -> some View {
         FinanceLayout.rowOnDesktop(spacing: 10, alignment: .center) {
             Toggle(title, isOn: $draft.hasDueDate)
-                .toggleStyle(.switch)
-                .tint(Palette.accent)
+                .editorSwitch()
             if !FinanceLayout.isPhone { Spacer(minLength: 0) }
             if draft.hasDueDate {
-                FinanceDateField(selection: date, quickDates: false, label: title)
+                FinanceDateField(selection: date, range: dueDateRange, quickDates: false, label: title)
                     .frame(width: FinanceLayout.isPhone ? nil : 178)
             }
         }
-        .font(.system(size: 12))
+        .font(FinanceLayout.isPhone ? .body : .system(size: 12))
     }
 
     private func accountPicker(_ title: String, noAccount: String, selection: Binding<UUID?>? = nil) -> some View {
@@ -366,11 +422,15 @@ struct LibraryForm: View {
 
     private var notesField: some View {
         fieldWrap("Комментарий") {
+            #if os(iOS)
+            PhoneEditorInput(label: "Комментарий", placeholder: "Необязательно", text: $draft.note, isNote: true)
+            #else
             TextField("Необязательно", text: $draft.note, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...3)
                 .compactFinanceField()
                 .accessibilityLabel("Комментарий")
+            #endif
         }
     }
 
@@ -381,50 +441,75 @@ struct LibraryForm: View {
             ("Красный", "red"), ("Серый", "slate"),
         ]
         let selectedColor = Palette.colorKey(draft.color)
+        #if os(iOS)
+        return fieldWrap("Цвет") {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 44), spacing: 8), count: 4), spacing: 8) {
+                colorButtons(options, selectedColor: selectedColor)
+            }
+        }
+        #else
         return HStack(spacing: 8) {
             Text("Цвет").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.muted)
-            ForEach(options, id: \.key) { color in
-                Button { draft.color = color.key } label: {
-                    Circle()
-                        .fill(Palette.color(color.key))
-                        .overlay {
-                            if selectedColor == color.key {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(Palette.surface)
-                            }
+            colorButtons(options, selectedColor: selectedColor)
+        }
+        #endif
+    }
+
+    private func colorButtons(_ options: [(name: String, key: String)], selectedColor: String) -> some View {
+        ForEach(options, id: \.key) { color in
+            Button { draft.color = color.key } label: {
+                Circle()
+                    .fill(Palette.color(color.key))
+                    .overlay {
+                        if selectedColor == color.key {
+                            Image(systemName: "checkmark")
+                                .font(FinanceLayout.isPhone ? .subheadline.weight(.semibold) : .system(size: 8, weight: .bold))
+                                .foregroundStyle(Palette.surface)
                         }
-                        .frame(width: 17, height: 17)
-                        .padding(2)
-                }
-                .buttonStyle(.plain)
-                .help(color.name)
-                .accessibilityLabel(color.name)
-                .accessibilityAddTraits(selectedColor == color.key ? .isSelected : [])
+                    }
+                    .frame(width: FinanceLayout.isPhone ? 32 : 17, height: FinanceLayout.isPhone ? 32 : 17)
+                    .padding(2)
+                    #if os(iOS)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(.rect)
+                    #endif
             }
+            .buttonStyle(.plain)
+            .help(color.name)
+            .accessibilityLabel(color.name)
+            .accessibilityAddTraits(selectedColor == color.key ? .isSelected : [])
         }
     }
 
     private func appearanceField(symbols: [String]) -> some View {
         let tint = Palette.color(draft.color)
         let iconOptions = symbols.contains(draft.icon) ? symbols : [draft.icon] + symbols
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 7) {
             colorChoices
             fieldWrap("Значок") {
                 let columns = FinanceLayout.isPhone
-                    ? [GridItem(.adaptive(minimum: 32, maximum: 37), spacing: 6)]
+                    ? Array(repeating: GridItem(.flexible(minimum: 44), spacing: 8), count: 5)
                     : Array(repeating: GridItem(.fixed(28), spacing: 6), count: 10)
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 6) {
                     ForEach(iconOptions, id: \.self) { symbol in
                         Button { draft.icon = symbol } label: {
                             FinanceIcon(symbol)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(FinanceLayout.isPhone ? .title3.weight(.medium) : .system(size: 13, weight: .medium))
                                 .foregroundStyle(draft.icon == symbol ? tint : Palette.muted)
+                                #if os(iOS)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .contentShape(.rect)
+                                #else
                                 .frame(width: 28, height: 25)
-                                .background(draft.icon == symbol ? tint.opacity(0.14) : Palette.raised, in: RoundedRectangle(cornerRadius: 6))
+                                #endif
+                                .background(draft.icon == symbol ? tint.opacity(0.14) : Palette.raised,
+                                            in: RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 12 : 6))
                                 .overlay {
                                     if draft.icon == symbol {
-                                        RoundedRectangle(cornerRadius: 6).strokeBorder(tint.opacity(0.7))
+                                        RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 12 : 6)
+                                            .strokeBorder(tint.opacity(0.7), lineWidth: FinanceLayout.isPhone ? 2 : 1)
+                                            .allowsHitTesting(false)
                                     }
                                 }
                         }
@@ -442,7 +527,7 @@ struct LibraryForm: View {
         let options = categoryEmojis(for: draft.kind)
         return fieldWrap("Эмодзи") {
             HStack(spacing: 8) {
-                CategoryEmojiButton(icon: $draft.icon, tint: Palette.color(draft.color))
+                CategoryEmojiButton(icon: $draft.icon, tint: Palette.color(draft.color), options: options)
                 LibraryAction("Случайный", symbol: "shuffle") {
                     if let emoji = options.filter({ $0 != draft.icon }).randomElement() {
                         draft.icon = emoji
@@ -453,15 +538,35 @@ struct LibraryForm: View {
     }
 
     private func fieldWrap<T: View>(_ title: String, @ViewBuilder content: () -> T) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 4) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 11, weight: .semibold))
                 .foregroundStyle(Palette.muted)
             content()
         }
     }
 
     private func balancePanel(_ title: String, label: String, value: String, symbol: String) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Glyph(symbol, size: 40)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(label).font(.subheadline).foregroundStyle(Palette.muted)
+                }
+            }
+            Text(value)
+                .font(.title2.weight(.semibold))
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Palette.text)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .combine)
+        #else
         HStack(spacing: 10) {
             Glyph(symbol, size: 28)
             VStack(alignment: .leading, spacing: 3) {
@@ -476,20 +581,25 @@ struct LibraryForm: View {
         }
         .padding(7)
         .background(Palette.raised, in: RoundedRectangle(cornerRadius: 8))
+        #endif
     }
 
     private func submit() {
         do {
             try validate()
+            #if os(iOS)
+            try store.commitChanges(save)
+            dismiss()
+            #else
             error = nil
+            if store.commit(save) {
+                dismiss()
+            } else {
+                error = store.errorMessage
+            }
+            #endif
         } catch {
             self.error = error.localizedDescription
-            return
-        }
-        if store.commit(save) {
-            dismiss()
-        } else {
-            error = store.errorMessage
         }
     }
 
@@ -598,6 +708,17 @@ struct LibraryForm: View {
             let category = FinanceCore.Category(id: original?.id ?? UUID(), name: draft.cleanedName, kind: draft.kind, icon: draft.icon, color: draft.color)
             book.categories.upsert(category)
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func editorSwitch() -> some View {
+        #if os(iOS)
+        toggleStyle(PhoneEditorSwitchStyle())
+        #else
+        toggleStyle(.switch).tint(Palette.accent)
+        #endif
     }
 }
 
@@ -777,12 +898,12 @@ private func categoryEmojis(for kind: CategoryKind) -> [String] {
 private struct CategoryEmojiButton: View {
     @Binding var icon: String
     let tint: Color
+    let options: [String]
     #if os(macOS)
     @State private var paletteRequest: UUID?
     #else
     @State private var isEditing = false
     @State private var emojiText = ""
-    @FocusState private var focusesEmojiInput: Bool
     #endif
 
     var body: some View {
@@ -794,7 +915,7 @@ private struct CategoryEmojiButton: View {
             isEditing = true
             #endif
         } label: {
-            Glyph(icon, tint: tint, size: 34)
+            Glyph(icon, tint: tint, size: FinanceLayout.isPhone ? 48 : 34)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -808,23 +929,48 @@ private struct CategoryEmojiButton: View {
         }
         #else
         .sheet(isPresented: $isEditing) {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionHeading("Эмодзи", subtitle: "Выберите эмодзи на клавиатуре.")
-                TextField("Эмодзи", text: $emojiText)
-                    .textFieldStyle(.plain)
-                    .compactFinanceField()
-                    .focused($focusesEmojiInput)
-                    .onChange(of: emojiText) { _, value in
-                        guard let emoji = firstCategoryEmoji(in: value) else { return }
-                        icon = String(emoji)
-                        isEditing = false
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        PhoneEditorInput(label: "Свой эмодзи", placeholder: "Эмодзи с клавиатуры", text: $emojiText)
+                            .onChange(of: emojiText) { _, value in
+                                guard let emoji = firstCategoryEmoji(in: value) else { return }
+                                icon = String(emoji)
+                                isEditing = false
+                            }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 8)], spacing: 8) {
+                            ForEach(options, id: \.self) { option in
+                                Button {
+                                    icon = option
+                                    isEditing = false
+                                } label: {
+                                    Text(option)
+                                        .font(.title)
+                                        .frame(maxWidth: .infinity, minHeight: 48)
+                                        .background(icon == option ? Palette.accent.opacity(0.14) : .clear,
+                                                    in: RoundedRectangle(cornerRadius: 12))
+                                        .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(icon == option ? .isSelected : [])
+                            }
+                        }
                     }
+                    .padding(16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .navigationTitle("Эмодзи категории")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Закрыть", systemImage: "xmark") { isEditing = false }
+                            .labelStyle(.iconOnly)
+                    }
+                }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.surface)
-            .presentationDetents([.height(150), .medium])
-            .task { focusesEmojiInput = true }
+            .presentationBackground(Palette.surface)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         #endif
     }

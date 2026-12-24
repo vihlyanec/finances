@@ -25,6 +25,22 @@ enum EditorRoute: Identifiable {
 
 }
 
+private extension View {
+    /// iPhone confirmation popovers may hide the cancel action. Keep it visible for deletions.
+    @ViewBuilder
+    func confirmDeletion<Item, Actions: View>(
+        _ title: String, isPresented: Binding<Bool>, presenting item: Item?,
+        @ViewBuilder actions: (Item) -> Actions, message: (Item) -> Text
+    ) -> some View {
+        #if os(iOS)
+        alert(title, isPresented: isPresented, presenting: item, actions: actions, message: message)
+        #else
+        confirmationDialog(title, isPresented: isPresented, titleVisibility: .visible,
+                           presenting: item, actions: actions, message: message)
+        #endif
+    }
+}
+
 @MainActor
 struct PlanDeletionButton<Label: View>: View {
     let occurrence: PlanOccurrence
@@ -37,7 +53,8 @@ struct PlanDeletionButton<Label: View>: View {
 
     var body: some View {
         Button(role: .destructive) { confirmsDeletion = true } label: { label() }
-            .confirmationDialog("Удалить «\(occurrence.plan.title)»?", isPresented: $confirmsDeletion, titleVisibility: .visible) {
+            .confirmDeletion("Удалить «\(occurrence.plan.title)»?", isPresented: $confirmsDeletion,
+                             presenting: occurrence) { occurrence in
                 if occurrence.plan.recurrence != nil {
                     Button("Удалить только это событие", role: .destructive) { remove(singleOccurrence: true) }
                     Button("Удалить всю цепочку", role: .destructive) { remove(singleOccurrence: false) }
@@ -45,7 +62,7 @@ struct PlanDeletionButton<Label: View>: View {
                     Button("Удалить план", role: .destructive) { remove(singleOccurrence: false) }
                 }
                 Button("Отмена", role: .cancel) {}
-            } message: {
+            } message: { occurrence in
                 Text("Событие на \(fullDate(occurrence.date))\nЗаписанные операции останутся в истории.")
             }
             .alert("Не удалось удалить план", isPresented: Binding(
@@ -86,10 +103,10 @@ struct OperationDeletionButton<Label: View>: View {
 
     var body: some View {
         Button(role: .destructive) { entryToDelete = entry } label: { label() }
-            .confirmationDialog("Удалить операцию «\(entryToDelete?.title ?? entry.title)»?", isPresented: Binding(
+            .confirmDeletion("Удалить операцию «\(entryToDelete?.title ?? entry.title)»?", isPresented: Binding(
                 get: { entryToDelete != nil },
                 set: { if !$0 { entryToDelete = nil } }
-            ), titleVisibility: .visible, presenting: entryToDelete) { original in
+            ), presenting: entryToDelete) { original in
                 Button("Удалить операцию", role: .destructive) { remove(original) }
                 Button("Отмена", role: .cancel) {}
             } message: { original in
@@ -163,7 +180,11 @@ struct OperationEditor: View {
     let route: EditorRoute
     @ObservedObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #else
     @FocusState private var amountFocused: Bool
+    #endif
 
     @State private var id: UUID
     @State private var openedAt: Date
@@ -293,27 +314,7 @@ struct OperationEditor: View {
     var body: some View {
         let evaluation = evaluate()
         let matches = matchingOccurrences
-        return VStack(spacing: 0) {
-            header
-            Divider().overlay(Palette.line)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let fixed = route.fixedOccurrence {
-                        factFields(fixed, evaluation: evaluation)
-                    } else {
-                        operationFields(evaluation, matches: matches)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-            }
-            .defaultScrollAnchor(.top)
-            Divider().overlay(Palette.line)
-            footer(evaluation)
-        }
-        .background(Palette.canvas)
-        .financeSheetFrame(width: route.fixedOccurrence == nil ? 540 : 446, height: sheetHeight(showsPlanPicker: !matches.isEmpty))
-        .defaultFocus($amountFocused, true)
+        return editorContent(evaluation, matches: matches)
         .onChange(of: kind) { _, value in
             if value != .income {
                 distributes = false
@@ -352,6 +353,75 @@ struct OperationEditor: View {
         }
     }
 
+    @ViewBuilder
+    private func editorContent(_ evaluation: Evaluation, matches: [PlanOccurrence]) -> some View {
+        #if os(iOS)
+        PhoneEditorForm(title: editorTitle, submitTitle: saveTitle, issue: $savingError, submit: {
+            if let problem = evaluation.message {
+                savingError = problem
+            } else {
+                save(evaluation)
+            }
+        }) {
+            if let fixed = route.fixedOccurrence {
+                factFields(fixed, evaluation: evaluation)
+            } else {
+                operationFields(evaluation, matches: matches)
+            }
+            if let before = evaluation.before, let after = evaluation.after {
+                impactPreview(before: before, after: after)
+            } else if let problem = evaluation.message {
+                Text(problem)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if case let .editOperation(entry) = route {
+                OperationDeletionButton(entry: entry, store: store, onDelete: { dismiss() }) {
+                    deletionLabel("Удалить операцию")
+                }
+                .buttonStyle(.plain)
+            } else if case let .editPlan(occurrence) = route {
+                PlanDeletionButton(occurrence: occurrence, store: store, onDelete: { dismiss() }) {
+                    deletionLabel("Удалить план")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        #else
+        VStack(spacing: 0) {
+            header
+            Divider().overlay(Palette.line)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let fixed = route.fixedOccurrence {
+                        factFields(fixed, evaluation: evaluation)
+                    } else {
+                        operationFields(evaluation, matches: matches)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+            }
+            .defaultScrollAnchor(.top)
+            Divider().overlay(Palette.line)
+            footer(evaluation)
+        }
+        .background(Palette.canvas)
+        .financeSheetFrame(width: route.fixedOccurrence == nil ? 540 : 446, height: sheetHeight(showsPlanPicker: !matches.isEmpty))
+        .defaultFocus($amountFocused, true)
+        #endif
+    }
+
+    #if os(iOS)
+    private func deletionLabel(_ text: String) -> some View {
+        Label(text, systemImage: "trash")
+            .font(.body)
+            .foregroundStyle(Palette.negative)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(.rect)
+    }
+    #else
     private func sheetHeight(showsPlanPicker: Bool) -> CGFloat {
         var height: CGFloat
         if route.fixedOccurrence != nil {
@@ -402,6 +472,8 @@ struct OperationEditor: View {
         .background(Palette.surface)
     }
 
+    #endif
+
     @ViewBuilder
     private func operationFields(_ evaluation: Evaluation, matches: [PlanOccurrence]) -> some View {
         let showsCategory = kind == .income || kind == .expense
@@ -409,6 +481,18 @@ struct OperationEditor: View {
         if canChooseKind {
             FinanceSegments(selection: $kind, choices: kindOptions, label: "Вид операции")
         }
+
+        #if os(iOS)
+        if planKindIsLocked {
+            Text("Вид плана закреплён за записанными операциями.")
+                .font(.footnote)
+                .foregroundStyle(Palette.muted)
+        } else if kind == .interest {
+            Text("Для начисленных процентов счёт и дата заданы автоматически.")
+                .font(.footnote)
+                .foregroundStyle(Palette.muted)
+        }
+        #endif
 
         if showsDebtSetup {
             FinanceSegments(selection: $debtDirection, choices: [
@@ -421,10 +505,15 @@ struct OperationEditor: View {
             amountField
         } beside: {
             field(needsPersonName ? "Имя" : "Название") {
+                #if os(iOS)
+                PhoneEditorInput(label: needsPersonName ? "Имя" : "Название",
+                                 placeholder: needsPersonName ? "Имя человека" : suggestedTitle, text: $title)
+                #else
                 TextField(needsPersonName ? "Имя человека" : suggestedTitle, text: $title)
                     .textFieldStyle(.plain)
                     .compactFinanceField()
                     .accessibilityLabel(needsPersonName ? "Имя" : "Название")
+                #endif
             }
         }
 
@@ -477,14 +566,14 @@ struct OperationEditor: View {
     }
 
     private func factFields(_ occurrence: PlanOccurrence, evaluation: Evaluation) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 11) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 4 : 8, alignment: .firstTextBaseline) {
                 Text(occurrence.plan.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
+                    .font(FinanceLayout.isPhone ? .headline : .system(size: 13, weight: .semibold))
+                    .lineLimit(FinanceLayout.isPhone ? nil : 1)
+                if !FinanceLayout.isPhone { Spacer(minLength: 4) }
                 Text("План на \(shortDate(occurrence.date))")
-                    .font(.system(size: 11))
+                    .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                     .foregroundStyle(Palette.muted)
             }
             pair {
@@ -497,9 +586,13 @@ struct OperationEditor: View {
                     showFactDistribution.toggle()
                 } label: {
                     Label("Распределение", systemImage: showFactDistribution ? "chevron.up" : "chevron.down")
+                        #if os(iOS)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                        #endif
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
+                .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.accent)
                 if showFactDistribution { allocationSection(evaluation) }
             }
@@ -508,6 +601,10 @@ struct OperationEditor: View {
 
     private var amountField: some View {
         field("Сумма") {
+            #if os(iOS)
+            PhoneEditorInput(label: "Сумма в рублях", placeholder: "0", text: $amountText,
+                             unit: "₽", allowsNegative: kind == .adjustment, emphasized: true)
+            #else
             HStack(spacing: 7) {
                 TextField("0", text: $amountText)
                     .textFieldStyle(.plain)
@@ -520,6 +617,7 @@ struct OperationEditor: View {
                     .accessibilityHidden(true)
             }
             .compactFinanceField()
+            #endif
         }
     }
 
@@ -543,10 +641,14 @@ struct OperationEditor: View {
 
     private var noteField: some View {
         field("Заметка") {
+            #if os(iOS)
+            PhoneEditorInput(label: "Заметка", placeholder: "Необязательно", text: $note, isNote: true)
+            #else
             TextField("Необязательно", text: $note)
                 .textFieldStyle(.plain)
                 .compactFinanceField()
                 .accessibilityLabel("Заметка")
+            #endif
         }
     }
 
@@ -564,7 +666,13 @@ struct OperationEditor: View {
                 } label: {
                     Image(systemName: "xmark.circle")
                         .foregroundStyle(Palette.muted)
+                        #if os(iOS)
+                        .font(.title3)
+                        .frame(width: 44, height: 48)
+                        .contentShape(.rect)
+                        #else
                         .padding(.horizontal, 3)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Очистить дату возврата")
@@ -575,16 +683,16 @@ struct OperationEditor: View {
     private func pair<First: View, Second: View>(
         @ViewBuilder first: () -> First, @ViewBuilder beside: () -> Second
     ) -> some View {
-        FinanceLayout.rowOnDesktop(spacing: 11) {
+        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 16 : 11) {
             first().frame(maxWidth: .infinity, alignment: .leading)
             beside().frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 4) {
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(FinanceLayout.isPhone ? .subheadline.weight(.medium) : .system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.muted)
             content()
         }
@@ -598,14 +706,30 @@ struct OperationEditor: View {
     }
 
     private func allocationSection(_ evaluation: Evaluation) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 8) {
             switchRow("Распределить доход", symbol: "arrow.branch", selection: distributionToggle)
             if distributes {
                 ForEach($allocationRows) { $row in
                     let otherIDs = Set(allocationRows.filter { $0.id != row.id }.compactMap(\.accountID))
-                    HStack(spacing: 7) {
+                    FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 7, alignment: .center) {
                         accountPicker("Счёт распределения", selection: $row.accountID,
                                       accounts: store.book.selectableAccounts(including: row.accountID).filter { !otherIDs.contains($0.id) })
+                        #if os(iOS)
+                        HStack(spacing: 8) {
+                            PhoneEditorInput(label: "Доля в процентах", placeholder: "Доля", text: $row.percent, unit: "%")
+                            Button {
+                                allocationRows.removeAll { $0.id == row.id }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(Palette.negative)
+                                    .frame(width: 44, height: 48)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Удалить долю")
+                        }
+                        #else
                         HStack(spacing: 4) {
                             TextField("0", text: $row.percent)
                                 .textFieldStyle(.plain)
@@ -625,19 +749,24 @@ struct OperationEditor: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Удалить долю")
+                        #endif
                     }
                 }
-                HStack(spacing: 10) {
+                FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 4 : 10, alignment: .center) {
                     if let unused = unusedAccounts.first {
                         Button {
                             allocationRows.append(AllocationRow(accountID: unused.id))
                         } label: {
                             Label("Добавить счёт", systemImage: "plus")
+                                #if os(iOS)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(.rect)
+                                #endif
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(Palette.accent)
                     }
-                    Spacer(minLength: 0)
+                    if !FinanceLayout.isPhone { Spacer(minLength: 0) }
                     if !allocationRows.isEmpty {
                         Button {
                             rememberAllocations.toggle()
@@ -646,13 +775,17 @@ struct OperationEditor: View {
                                 rememberAllocations ? "Сохранится как шаблон" : "Запомнить доли",
                                 systemImage: rememberAllocations ? "bookmark.fill" : "bookmark"
                             )
+                            #if os(iOS)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(.rect)
+                            #endif
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(rememberAllocations ? Palette.accent : Palette.muted)
                         .accessibilityAddTraits(rememberAllocations ? .isSelected : [])
                     }
                 }
-                .font(.system(size: 11, weight: .medium))
+                .font(FinanceLayout.isPhone ? .body.weight(.medium) : .system(size: 11, weight: .medium))
 
                 if !planned {
                     switchRow("Отложить на цель", symbol: "target", selection: $savesForGoal)
@@ -663,16 +796,24 @@ struct OperationEditor: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 9))
+        .padding(.horizontal, FinanceLayout.isPhone ? 12 : 10)
+        .padding(.vertical, FinanceLayout.isPhone ? 8 : 7)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 16 : 9))
         .overlay {
-            RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line)
+            RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 16 : 9).strokeBorder(Palette.line)
                 .allowsHitTesting(false)
         }
     }
 
     private func switchRow(_ title: String, symbol: String, selection: Binding<Bool>) -> some View {
+        #if os(iOS)
+        Toggle(isOn: selection) {
+            Label(title, systemImage: symbol)
+                .font(.body)
+                .foregroundStyle(Palette.text)
+        }
+        .toggleStyle(PhoneEditorSwitchStyle())
+        #else
         HStack(spacing: 7) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .medium))
@@ -688,13 +829,14 @@ struct OperationEditor: View {
                 .tint(Palette.accent)
         }
         .frame(minHeight: 25)
+        #endif
     }
 
     @ViewBuilder
     private func goalFields(_ suggestion: GoalContributionSuggestion?) -> some View {
         if store.book.goals.isEmpty {
             Text("Сначала создайте цель в разделе «Цели».")
-                .font(.system(size: 11))
+                .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                 .foregroundStyle(Palette.muted)
         } else {
             FinanceSelect(selection: $goalID, choices: store.book.goals.map { goal in
@@ -707,31 +849,40 @@ struct OperationEditor: View {
                 if amount > 0 {
                     let percent = previous == nil ? suggestion.percent : Double(amount) * 100 / Double(entry.amount)
                     let percentage = percent.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "ru_RU")))
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 4 : 5, alignment: .firstTextBaseline) {
                         Text(previous == nil ? "Безопасно отложить" : "Сумма на цель")
                             .foregroundStyle(Palette.muted)
                         Text("\(percentage) % · \(rub(amount))")
                             .fontWeight(.semibold)
                             .foregroundStyle(Palette.accent)
                             .monospacedDigit()
-                        Spacer(minLength: 2)
-                        Button(customGoalAmount ? "По подсказке" : "Своя сумма") {
+                        if !FinanceLayout.isPhone { Spacer(minLength: 2) }
+                        Button {
                             customGoalAmount.toggle()
                             goalAmountText = customGoalAmount ? Self.amountInput(min(amount, suggestion.amount)) : ""
+                        } label: {
+                            Text(customGoalAmount ? "По подсказке" : "Своя сумма")
+                                #if os(iOS)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(.rect)
+                                #endif
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(Palette.accent)
                         .disabled(suggestion.amount <= 0)
                     }
-                    .font(.system(size: 11))
+                    .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                     .help("Подсказка сохраняет не менее 90 % дневного лимита на 30 дней.")
                 } else {
                     Text(suggestion.remaining == 0 ? "На цель уже накоплена нужная сумма." : "Сейчас безопасная сумма на цель — 0 ₽.")
-                        .font(.system(size: 11))
+                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
                         .foregroundStyle(Palette.muted)
                 }
                 if customGoalAmount {
                     field("Сумма на цель") {
+                        #if os(iOS)
+                        PhoneEditorInput(label: "Сумма на цель в рублях", placeholder: "0", text: $goalAmountText, unit: "₽")
+                        #else
                         HStack(spacing: 5) {
                             TextField("0", text: $goalAmountText)
                                 .textFieldStyle(.plain)
@@ -740,25 +891,26 @@ struct OperationEditor: View {
                             Text("₽").foregroundStyle(Palette.muted)
                         }
                         .compactFinanceField()
+                        #endif
                     }
-                    .frame(maxWidth: 140)
+                    .frame(maxWidth: FinanceLayout.isPhone ? nil : 140)
                 }
             }
         }
     }
 
     private func postingPreview(_ entry: Entry, accounts: [Account]) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: FinanceLayout.isPhone ? 8 : 3) {
             ForEach(entry.postings) { posting in
-                HStack(spacing: 6) {
+                HStack(spacing: FinanceLayout.isPhone ? 8 : 6) {
                     if let account = accounts.first(where: { $0.id == posting.accountID }) {
                         Circle().fill(Palette.color(account.color)).frame(width: 5, height: 5)
-                        Text(account.name).lineLimit(1)
+                        Text(account.name).lineLimit(FinanceLayout.isPhone ? nil : 1)
                     }
                     Spacer(minLength: 4)
                     Text(rub(posting.amount)).monospacedDigit().fontWeight(.semibold)
                 }
-                .font(.system(size: 11))
+                .font(FinanceLayout.isPhone ? .subheadline : .system(size: 11))
             }
         }
         .padding(.horizontal, 8)
@@ -767,6 +919,7 @@ struct OperationEditor: View {
         .background(Palette.raised, in: RoundedRectangle(cornerRadius: 6))
     }
 
+    #if os(macOS)
     private func footer(_ evaluation: Evaluation) -> some View {
         VStack(spacing: 8) {
             if let before = evaluation.before, let after = evaluation.after {
@@ -786,14 +939,8 @@ struct OperationEditor: View {
             HStack(spacing: 7) {
                 if case let .editOperation(entry) = route {
                     OperationDeletionButton(entry: entry, store: store, onDelete: { dismiss() }) {
-                        if FinanceLayout.isPhone {
-                            Label("Удалить", systemImage: "trash")
-                                .labelStyle(.iconOnly)
-                                .foregroundStyle(Palette.negative)
-                        } else {
-                            Label("Удалить", systemImage: "trash")
-                                .foregroundStyle(Palette.negative)
-                        }
+                        Label("Удалить", systemImage: "trash")
+                            .foregroundStyle(Palette.negative)
                     }
                     .buttonStyle(FinanceButtonStyle())
                     .accessibilityLabel("Удалить операцию")
@@ -818,6 +965,8 @@ struct OperationEditor: View {
         .background(Palette.surface)
     }
 
+    #endif
+
     private func impactPreview(before: Forecast, after: Forecast) -> some View {
         let shortfall = after.firstShortfall
         let checkedAccount = kind == .transfer || kind == .expense || isDebt ? accountID : nil
@@ -827,11 +976,11 @@ struct OperationEditor: View {
         let tint = shortfall == nil && accountShortfall == nil ? Palette.accent : Palette.negative
         let outOfHorizon = planned && after.days.last.map { $0.date < Calendar.current.startOfDay(for: date) } == true
 
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 4) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 4 : 6, alignment: .center) {
                 Label("Влияние на 30 дней", systemImage: tint == Palette.accent ? "waveform.path" : "exclamationmark.circle.fill")
                     .foregroundStyle(tint)
-                Spacer(minLength: 4)
+                if !FinanceLayout.isPhone { Spacer(minLength: 4) }
                 if let shortfall {
                     Text("Нехватка с \(shortDate(shortfall))")
                         .foregroundStyle(tint)
@@ -843,20 +992,50 @@ struct OperationEditor: View {
                         .foregroundStyle(Palette.muted)
                 }
             }
-            .font(.system(size: 10, weight: .semibold))
+            .font(FinanceLayout.isPhone ? .headline : .system(size: 10, weight: .semibold))
 
-            HStack(spacing: 9) {
+            FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 12 : 9, alignment: .center) {
                 impactMetric("Лимит в день", before: before.safeDaily, after: after.safeDaily)
                 impactMetric("Мин. остаток", before: before.lowestBalance, after: after.lowestBalance)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.075), in: RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 8)
+        .padding(.vertical, FinanceLayout.isPhone ? 16 : 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.075), in: RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 16 : 7))
         .accessibilityElement(children: .contain)
     }
 
     private func impactMetric(_ label: String, before: Money, after: Money) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.subheadline).foregroundStyle(Palette.muted)
+            let amount = Text(rub(after))
+                .foregroundStyle(after < before ? Palette.negative : (after > before ? Palette.positive : Palette.text))
+                .fontWeight(.semibold)
+            if before == after {
+                amount
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text(rub(before)).foregroundStyle(Palette.muted)
+                        Image(systemName: "arrow.right").font(.footnote).foregroundStyle(Palette.muted)
+                        amount
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Было \(rub(before))").foregroundStyle(Palette.muted)
+                        amount
+                    }
+                }
+            }
+        }
+        .font(.body)
+        .monospacedDigit()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(label)
+        .accessibilityValue(before == after ? rub(after) : "Было \(rub(before)), станет \(rub(after))")
+        #else
         HStack(spacing: 4) {
             Text(label).foregroundStyle(Palette.muted)
             if before != after {
@@ -872,6 +1051,7 @@ struct OperationEditor: View {
         .lineLimit(1)
         .minimumScaleFactor(0.75)
         .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
     }
 
     private var isDebt: Bool { kind == .debtIn || kind == .debtOut }
@@ -1193,16 +1373,30 @@ struct OperationEditor: View {
 
     private func save(_ evaluation: Evaluation) {
         guard evaluation.message == nil, let draft = evaluation.draft else { return }
+        #if os(iOS)
+        do {
+            try store.commitChanges { try applyEdit(draft, goalAmount: evaluation.goalAmount, to: &$0) }
+            dismiss()
+        } catch {
+            savingError = error.localizedDescription
+        }
+        #else
         if store.commit({ try applyEdit(draft, goalAmount: evaluation.goalAmount, to: &$0) }) {
             dismiss()
         } else {
             savingError = store.errorMessage
         }
+        #endif
     }
 
     private var distributionToggle: Binding<Bool> {
         Binding(get: { distributes }, set: { enabled in
-            withAnimation(.easeInOut(duration: 0.16)) {
+            #if os(iOS)
+            let animation: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.16)
+            #else
+            let animation: Animation? = .easeInOut(duration: 0.16)
+            #endif
+            withAnimation(animation) {
                 distributes = enabled
                 if enabled && allocationRows.isEmpty {
                     let all = Set(store.book.activeAccounts.map(\.id))

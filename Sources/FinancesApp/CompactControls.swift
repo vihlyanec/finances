@@ -22,23 +22,35 @@ struct FinanceSelect<Value: Hashable>: View {
     let placeholder: String
     let label: String
     @State private var isOpen = false
+    #if os(iOS)
+    @State private var query = ""
+    #endif
 
     var body: some View {
         let choice = choices.first { $0.value == selection }
         Button {
+            #if os(iOS)
+            query = ""
+            #endif
             isOpen.toggle()
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: FinanceLayout.isPhone ? 8 : 7) {
                 if let icon = choice?.icon {
                     FinanceIcon(icon)
+                        #if os(iOS)
+                        .font(.title3.weight(.medium))
+                        .frame(minWidth: 24)
+                        #endif
                         .foregroundStyle(choice?.tint ?? Palette.accent)
+                        .accessibilityHidden(true)
                 }
                 Text(choice?.title ?? placeholder)
                     .foregroundStyle(choice == nil ? Palette.muted : Palette.text)
-                    .lineLimit(1)
-                Spacer(minLength: 3)
+                    .lineLimit(FinanceLayout.isPhone ? nil : 1)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(FinanceLayout.isPhone ? .footnote.weight(.semibold) : .system(size: 9, weight: .semibold))
                     .foregroundStyle(Palette.faint)
             }
             .compactFinanceField()
@@ -46,6 +58,24 @@ struct FinanceSelect<Value: Hashable>: View {
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityValue(choice?.title ?? placeholder)
+        #if os(iOS)
+        .sheet(isPresented: $isOpen) {
+            NavigationStack {
+                choiceList
+                    .navigationTitle(label)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Отмена", systemImage: "xmark") { isOpen = false }
+                                .labelStyle(.iconOnly)
+                        }
+                    }
+            }
+            .presentationBackground(Palette.surface)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        #else
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             ScrollView {
                 VStack(spacing: 2) {
@@ -75,7 +105,7 @@ struct FinanceSelect<Value: Hashable>: View {
                                         .accessibilityHidden(true)
                                 }
                             }
-                            .frame(height: FinanceLayout.isPhone ? 38 : 29)
+                            .frame(height: 29)
                             .padding(.horizontal, 7)
                             .contentShape(.rect)
                         }
@@ -86,11 +116,66 @@ struct FinanceSelect<Value: Hashable>: View {
                 .padding(5)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(width: 236, height: CGFloat(max(1, min(choices.count, 8))) * (FinanceLayout.isPhone ? 40 : 31) + 10)
+            .frame(width: 236, height: CGFloat(max(1, min(choices.count, 8))) * 31 + 10)
             .background(Palette.surface)
             .financePopover()
         }
+        #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var choiceList: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let options = term.isEmpty ? choices : choices.filter { $0.title.localizedCaseInsensitiveContains(term) }
+        let list = List(options) { option in
+            Button {
+                selection = option.value
+                isOpen = false
+            } label: {
+                HStack(spacing: 12) {
+                    if let icon = option.icon {
+                        FinanceIcon(icon)
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(option.tint)
+                            .frame(minWidth: 24)
+                            .accessibilityHidden(true)
+                    }
+                    Text(option.title)
+                        .foregroundStyle(Palette.text)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    if option.value == selection {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(Palette.accent)
+                            .fontWeight(.semibold)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(.body)
+                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(option.value == selection ? .isSelected : [])
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        }
+        .listStyle(.plain)
+        .scrollDismissesKeyboard(.interactively)
+        .overlay {
+            if options.isEmpty {
+                Text(choices.isEmpty ? "Нет доступных вариантов" : "Ничего не найдено")
+                    .font(.body)
+                    .foregroundStyle(Palette.muted)
+            }
+        }
+        if choices.count > 10 {
+            list.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск")
+        } else {
+            list
+        }
+    }
+    #endif
 }
 
 struct FinanceSegments<Value: Hashable>: View {
@@ -98,40 +183,61 @@ struct FinanceSegments<Value: Hashable>: View {
     let choices: [FinanceOption<Value>]
     let label: String
 
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var columns: Int {
+        if typeSize.isAccessibilitySize { return 1 }
+        if typeSize > .large || choices.contains(where: { $0.icon != nil }) { return 2 }
+        return choices.count > 4 ? 3 : max(choices.count, 1)
+    }
+    #endif
+
     var body: some View {
         Group {
-            if FinanceLayout.isPhone && choices.count > 4 {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
-                    options
+            #if os(iOS)
+            VStack(spacing: 4) {
+                ForEach(Array(stride(from: 0, to: choices.count, by: columns)), id: \.self) { index in
+                    HStack(spacing: 4) {
+                        options(choices[index..<min(index + columns, choices.count)])
+                    }
                 }
-            } else {
-                HStack(spacing: 3) { options }
             }
+            #else
+            HStack(spacing: 3) { options(choices[...]) }
+            #endif
         }
-        .padding(3)
-        .background(Palette.raised, in: RoundedRectangle(cornerRadius: 9))
+        .padding(FinanceLayout.isPhone ? 4 : 3)
+        .background(Palette.raised, in: RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 12 : 9))
         .overlay {
-            RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line)
+            RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 12 : 9).strokeBorder(Palette.line)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
     }
 
-    private var options: some View {
-        ForEach(choices) { choice in
+    private func options(_ options: ArraySlice<FinanceOption<Value>>) -> some View {
+        ForEach(options) { choice in
             Button {
                 selection = choice.value
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: FinanceLayout.isPhone ? 8 : 5) {
                     if let icon = choice.icon {
                         FinanceIcon(icon)
+                            #if os(iOS)
+                            .font(.title3.weight(.medium))
+                            .frame(minWidth: 24)
+                            #endif
+                            .accessibilityHidden(true)
                     }
-                    Text(choice.title).lineLimit(1)
+                    Text(choice.title)
+                        .lineLimit(FinanceLayout.isPhone ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, FinanceLayout.isPhone ? 4 : 8)
-                .frame(maxWidth: .infinity)
-                .frame(height: FinanceLayout.isPhone ? 34 : 25)
+                .padding(.vertical, FinanceLayout.isPhone ? 4 : 0)
+                .frame(maxWidth: .infinity, minHeight: FinanceLayout.isPhone ? 44 : 25)
                 .contentShape(.rect)
             }
             .buttonStyle(CompactChoiceStyle(selected: selection == choice.value))
@@ -149,7 +255,11 @@ struct FinanceDateField: View {
     var onSelect: (() -> Void)? = nil
 
     @State private var isOpen = false
+    #if os(iOS)
+    @State private var draftDate = Date()
+    #else
     @State private var shownMonth = Date()
+    #endif
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -159,18 +269,28 @@ struct FinanceDateField: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 5) {
             Button {
+                #if os(iOS)
+                draftDate = range.map { min(max(selection, $0.lowerBound), $0.upperBound) } ?? selection
+                #else
                 shownMonth = calendar.dateInterval(of: .month, for: selection)?.start ?? selection
+                #endif
                 isOpen.toggle()
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "calendar").foregroundStyle(Palette.accent)
+                HStack(spacing: FinanceLayout.isPhone ? 8 : 7) {
+                    Image(systemName: "calendar")
+                        #if os(iOS)
+                        .font(.title3.weight(.medium))
+                        .frame(minWidth: 24)
+                        #endif
+                        .foregroundStyle(Palette.accent)
                     Text(placeholder ?? dateLabel(selection))
+                        .multilineTextAlignment(.leading)
                         .foregroundStyle(placeholder == nil ? Palette.text : Palette.muted)
                     Spacer(minLength: 3)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(FinanceLayout.isPhone ? .footnote.weight(.semibold) : .system(size: 9, weight: .semibold))
                         .foregroundStyle(Palette.faint)
                 }
                 .compactFinanceField()
@@ -178,18 +298,60 @@ struct FinanceDateField: View {
             .buttonStyle(.plain)
             .accessibilityLabel(label)
             .accessibilityValue(placeholder ?? fullDate(selection))
+            #if os(iOS)
+            .sheet(isPresented: $isOpen) {
+                NavigationStack {
+                    ScrollView {
+                        DatePicker(label, selection: $draftDate,
+                                   in: range ?? Date.distantPast...Date.distantFuture,
+                                   displayedComponents: .date)
+                            .datePickerStyle(.graphical)
+                            .labelsHidden()
+                            .padding(.horizontal, 12)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .navigationTitle(label)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Отмена", systemImage: "xmark") { isOpen = false }
+                                .labelStyle(.iconOnly)
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Готово") { choose(calendar.startOfDay(for: draftDate)) }
+                        }
+                    }
+                }
+                .tint(Palette.accent)
+                .environment(\.locale, Locale(identifier: "ru_RU"))
+                .presentationBackground(Palette.surface)
+                .presentationDetents([.height(456), .large])
+                .presentationDragIndicator(.visible)
+            }
+            #else
             .popover(isPresented: $isOpen, arrowEdge: .bottom) {
                 monthGrid.financePopover()
             }
+            #endif
 
             if quickDates {
-                HStack(spacing: 4) {
-                    quickDate("Сегодня", offset: 0)
-                    quickDate("Вчера", offset: -1)
-                    quickDate("Позавчера", offset: -2)
+                #if os(iOS)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { quickDateButtons }
+                    VStack(spacing: 8) { quickDateButtons }
                 }
+                #else
+                HStack(spacing: 4) { quickDateButtons }
+                #endif
             }
         }
+    }
+
+    @ViewBuilder
+    private var quickDateButtons: some View {
+        quickDate("Сегодня", offset: 0)
+        quickDate("Вчера", offset: -1)
+        quickDate("Позавчера", offset: -2)
     }
 
     private func quickDate(_ title: String, offset: Int) -> some View {
@@ -200,8 +362,8 @@ struct FinanceDateField: View {
             choose(date)
         } label: {
             Text(title)
-                .padding(.horizontal, 7)
-                .frame(height: FinanceLayout.isPhone ? 28 : 22)
+                .padding(.horizontal, FinanceLayout.isPhone ? 8 : 7)
+                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, minHeight: FinanceLayout.isPhone ? 44 : 22)
                 .contentShape(.rect)
         }
         .buttonStyle(CompactChoiceStyle(selected: isSelected, fontSize: 10, fillsIdle: true))
@@ -209,6 +371,7 @@ struct FinanceDateField: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    #if os(macOS)
     private var monthGrid: some View {
         VStack(spacing: 7) {
             HStack(spacing: 5) {
@@ -235,7 +398,7 @@ struct FinanceDateField: View {
             }
         }
         .padding(10)
-        .frame(width: FinanceLayout.isPhone ? 308 : 258)
+        .frame(width: 258)
         .foregroundStyle(Palette.text)
         .background(Palette.surface)
     }
@@ -258,7 +421,7 @@ struct FinanceDateField: View {
             Text(String(calendar.component(.day, from: date)))
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
-                .frame(height: FinanceLayout.isPhone ? 38 : 28)
+                .frame(height: 28)
                 .overlay {
                     if isToday && !selected {
                         RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.accent.opacity(0.35))
@@ -287,6 +450,8 @@ struct FinanceDateField: View {
         .disabled(!canShow(destination))
         .accessibilityLabel(offset < 0 ? "Предыдущий месяц" : "Следующий месяц")
     }
+
+    #endif
 
     private func dateLabel(_ date: Date) -> String {
         if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
@@ -321,7 +486,19 @@ struct FinanceDateField: View {
 
 extension View {
     func compactFinanceField() -> some View {
-        let height: CGFloat = FinanceLayout.isPhone ? 42 : 34
+        #if os(iOS)
+        return self.font(.body)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(.rect)
+        #else
+        let height: CGFloat = 34
         return self.font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 9)
             .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .leading)
@@ -331,6 +508,7 @@ extension View {
                     .allowsHitTesting(false)
             }
             .contentShape(.rect)
+        #endif
     }
 }
 
@@ -358,19 +536,183 @@ private struct CompactChoiceStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.system(size: fontSize, weight: selected ? .semibold : .medium))
+                .font(FinanceLayout.isPhone
+                      ? .subheadline.weight(selected ? .semibold : .medium)
+                      : .system(size: fontSize, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? Palette.accent : Palette.text)
                 .background {
-                    RoundedRectangle(cornerRadius: 6).fill(background)
+                    RoundedRectangle(cornerRadius: FinanceLayout.isPhone ? 8 : 6).fill(background)
                 }
                 .opacity(isEnabled ? 1 : 0.42)
                 .onHover { hovered = $0 }
         }
 
         private var background: Color {
+            if FinanceLayout.isPhone && selected && !fillsIdle && !configuration.isPressed {
+                return Palette.surface
+            }
             if selected { return Palette.accent.opacity(configuration.isPressed ? 0.22 : 0.14) }
             if isEnabled && (configuration.isPressed || hovered) { return Palette.accent.opacity(0.08) }
             return fillsIdle ? Palette.raised : .clear
         }
     }
 }
+
+#if os(iOS)
+/// Tapping the title or margins toggles once, while dragging the switch remains native.
+struct PhoneEditorSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.label
+                .fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
+            Spacer(minLength: 0)
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(Palette.accent)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .background {
+            Color.clear
+                .contentShape(.rect)
+                .onTapGesture { configuration.isOn.toggle() }
+        }
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.switch)
+        }
+    }
+}
+
+private struct PhoneEditorFocusKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
+/// Editors share a single scroll view so focusing a field never swaps its hierarchy.
+struct PhoneEditorForm<Content: View>: View {
+    let title: String
+    let submitTitle: String
+    @Binding var issue: String?
+    let submit: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    @State private var hasFocusedField = false
+
+    private var submitInToolbar: Bool {
+        heightClass == .compact || typeSize.isAccessibilitySize
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) { content() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollBounceBehavior(.basedOnSize)
+            .onPreferenceChange(PhoneEditorFocusKey.self) { hasFocusedField = $0 }
+            .background(Palette.canvas)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !submitInToolbar {
+                    Button(action: submit) {
+                        Text(submitTitle)
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(FinanceButtonStyle(primary: true))
+                    .keyboardShortcut(.defaultAction)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Palette.canvas)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
+                        .keyboardShortcut(.cancelAction)
+                }
+                if submitInToolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(submitTitle, systemImage: "checkmark", action: submit)
+                            .labelStyle(.iconOnly)
+                            .keyboardShortcut(.defaultAction)
+                    }
+                }
+                if hasFocusedField {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Скрыть клавиатуру", systemImage: "keyboard.chevron.compact.down") {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                            to: nil, from: nil, for: nil)
+                        }
+                        .labelStyle(.iconOnly)
+                    }
+                }
+            }
+            .alert("Не удалось сохранить", isPresented: Binding(
+                get: { issue != nil }, set: { if !$0 { issue = nil } }
+            )) {
+                Button("Закрыть", role: .cancel) { issue = nil }
+            } message: {
+                Text(issue ?? "")
+            }
+        }
+        .tint(Palette.accent)
+        .environment(\.locale, Locale(identifier: "ru_RU"))
+    }
+}
+
+struct PhoneEditorInput: View {
+    let label: String
+    let placeholder: String
+    @Binding var text: String
+    var unit: String? = nil
+    var allowsNegative = false
+    var isNote = false
+    var emphasized = false
+
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(Palette.faint),
+                      axis: isNote ? .vertical : .horizontal)
+                .textFieldStyle(.plain)
+                .lineLimit(1...(isNote ? 4 : 1))
+                .font(unit == nil ? .body : (emphasized ? Font.title2.weight(.semibold) : Font.body).monospacedDigit())
+                .keyboardType(unit == nil ? .default : allowsNegative ? .numbersAndPunctuation : .decimalPad)
+                .focused($focused)
+                .frame(minHeight: 44)
+                .accessibilityLabel(label)
+            if let unit {
+                Text(unit)
+                    .font(emphasized ? .title2 : .body)
+                    .foregroundStyle(Palette.muted)
+                    .accessibilityHidden(true)
+            }
+        }
+        .compactFinanceField()
+        .overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Palette.accent, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onTapGesture { focused = true }
+        .preference(key: PhoneEditorFocusKey.self, value: focused)
+    }
+}
+#endif

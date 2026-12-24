@@ -10,6 +10,10 @@ struct FinanceAdvisorView: View {
     @State private var showReset = false
     @State private var showFilePicker = false
     @State private var reviewPresentation: AdvisorStatementReview?
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
     private let suggestions = [
         "Могу ли я купить телефон за 70 000 ₽?",
@@ -27,7 +31,9 @@ struct FinanceAdvisorView: View {
             } else {
                 #if os(iOS)
                 ScrollView {
-                    connectCard.frame(maxWidth: .infinity)
+                    connectCard
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 8)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 #else
@@ -36,7 +42,7 @@ struct FinanceAdvisorView: View {
             }
         }
         .frame(maxWidth: 920, maxHeight: .infinity)
-        .padding(.horizontal, FinanceLayout.isPhone ? 12 : 26)
+        .padding(.horizontal, FinanceLayout.isPhone ? 16 : 26)
         .padding(.bottom, FinanceLayout.isPhone ? 8 : 22)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .alert("Запросы используют твой тариф ChatGPT", isPresented: Binding(
@@ -47,7 +53,7 @@ struct FinanceAdvisorView: View {
         } message: {
             Text("Расход лимита и настройки приложения доступны в настройках использования ChatGPT.")
         }
-        .confirmationDialog("Начать новый чат?", isPresented: $showReset, titleVisibility: .visible) {
+        .financeConfirmation("Начать новый чат?", isPresented: $showReset) {
             Button("Начать новый чат") { advisor.resetConversation() }
             Button("Отмена", role: .cancel) {}
         } message: {
@@ -64,6 +70,7 @@ struct FinanceAdvisorView: View {
         ) { result in
             switch result {
             case .success(let url): advisor.attachStatement(from: url)
+            case .failure(let error as CocoaError) where error.code == .userCancelled: break
             case .failure(let error): advisor.showAttachmentError(error)
             }
         }
@@ -81,15 +88,15 @@ struct FinanceAdvisorView: View {
     }
 
     private var connectCard: some View {
-        FinanceCard(padding: FinanceLayout.isPhone ? 18 : 28) {
+        FinanceCard(padding: FinanceLayout.isPhone ? 16 : 28) {
             VStack(alignment: .leading, spacing: 16) {
                 Glyph("bubble.left", size: 44)
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Подключи свой ChatGPT")
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(FinanceLayout.isPhone ? .title2.weight(.semibold) : .system(size: 24, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Text("Войди в браузере и разреши использовать свой тариф ChatGPT для ответов на вопросы о бюджете.")
-                        .font(.system(size: 14))
+                        .font(FinanceLayout.isPhone ? .body : .system(size: 14))
                         .foregroundStyle(Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -100,27 +107,35 @@ struct FinanceAdvisorView: View {
                         Text("Отключаю ChatGPT…").foregroundStyle(Palette.muted)
                     }
                 } else if connection.isConnecting {
-                    HStack(spacing: 9) {
-                        ProgressView().controlSize(.small)
-                        Text("Заверши вход в браузере")
-                            .foregroundStyle(Palette.muted)
+                    FinanceLayout.rowOnDesktop(spacing: 8, alignment: .center) {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Заверши вход в браузере")
+                                .foregroundStyle(Palette.muted)
+                        }
                         Button("Отмена") { advisor.cancelSignIn() }
                             .buttonStyle(FinanceButtonStyle())
                     }
                 } else {
-                    FinanceLayout.rowOnDesktop(spacing: 9) {
-                        Button("Продолжить с ChatGPT") { advisor.connect() }
-                            .buttonStyle(FinanceButtonStyle(primary: true))
+                    FinanceLayout.rowOnDesktop(spacing: 8) {
+                        Button { advisor.connect() } label: {
+                            Text("Продолжить с ChatGPT")
+                                .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                        }
+                        .buttonStyle(FinanceButtonStyle(primary: true))
                         if connection.hasSavedAccount {
-                            Button("Другой аккаунт") { advisor.connect(useDifferentAccount: true) }
-                                .buttonStyle(FinanceButtonStyle())
+                            Button { advisor.connect(useDifferentAccount: true) } label: {
+                                Text("Другой аккаунт")
+                                    .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil)
+                            }
+                            .buttonStyle(FinanceButtonStyle())
                         }
                     }
                 }
 
                 if let issue = advisor.issue {
                     Text(issue)
-                        .font(.system(size: 12))
+                        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
                         .foregroundStyle(Palette.negative)
                         .textSelection(.enabled)
                 }
@@ -128,64 +143,103 @@ struct FinanceAdvisorView: View {
                     Text("При отправке OpenAI получит вопрос, недавние сообщения чата и сводку из «Финансов» с суммами, категориями и привычками в тратах.")
                         .foregroundStyle(Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
-                    Link("Политика конфиденциальности OpenAI", destination: URL(string: "https://openai.com/policies/privacy-policy/")!)
+                    Link(destination: URL(string: "https://openai.com/policies/privacy-policy/")!) {
+                        Text("Политика конфиденциальности OpenAI")
+                            .frame(minHeight: FinanceLayout.isPhone ? 44 : nil)
+                            .multilineTextAlignment(.leading)
+                            .contentShape(.rect)
+                    }
                 }
-                .font(.system(size: 11))
+                .font(FinanceLayout.isPhone ? .footnote : .system(size: 11))
             }
         }
         .frame(maxWidth: 535, maxHeight: .infinity)
     }
 
     private var conversation: some View {
+        #if os(iOS)
+        VStack(spacing: 8) {
+            if !compactComposer {
+                conversationToolbar
+            }
+            transcript
+            composer
+        }
+        .toolbar {
+            ToolbarItem(placement: .keyboard) {
+                Button("Скрыть клавиатуру", systemImage: "keyboard.chevron.compact.down") {
+                    composerFocused = false
+                }
+                .labelStyle(.iconOnly)
+            }
+        }
+        #else
         VStack(spacing: 12) {
             conversationToolbar
             transcript
-            if let review = advisor.statementReview { reviewRow(review) }
-            if !isBookAvailable {
-                errorRow("Не удалось открыть хранилище «Финансов». Проверь доступ к нему и перезапусти приложение.")
-            } else if let issue = advisor.issue {
-                errorRow(issue)
-            }
+            chatStatus
             composer
         }
-        .padding(FinanceLayout.isPhone ? 9 : 14)
+        .padding(14)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 32, style: .continuous).strokeBorder(Palette.line)
                 .allowsHitTesting(false)
         }
+        #endif
+    }
+
+    #if os(iOS)
+    private var compactComposer: Bool {
+        typeSize.isAccessibilitySize || verticalSizeClass == .compact
+    }
+    #endif
+
+    @ViewBuilder
+    private var chatStatus: some View {
+        if let review = advisor.statementReview { reviewRow(review) }
+        if !isBookAvailable {
+            errorRow("Не удалось открыть хранилище «Финансов». Проверь доступ к нему и перезапусти приложение.")
+        } else if let issue = advisor.issue {
+            errorRow(issue)
+        }
     }
 
     private var conversationToolbar: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: FinanceLayout.isPhone ? 6 : 10) {
+            HStack(spacing: FinanceLayout.isPhone ? 4 : 10) {
                 modelMenu
                 speedMenu
-                Spacer(minLength: 4)
+                if !FinanceLayout.isPhone { Spacer(minLength: 4) }
                 if store.isDemo && !FinanceLayout.isPhone { demoIndicator }
                 Button {
                     showReset = true
                 } label: {
                     if FinanceLayout.isPhone {
                         Image(systemName: "square.and.pencil")
+                            .font(.title3)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
                     } else {
                         Label("Новый чат", systemImage: "square.and.pencil")
                     }
                 }
+                #if os(macOS)
                 .buttonStyle(FinanceButtonStyle())
+                #endif
                 .accessibilityLabel("Новый чат")
-                .disabled(advisor.messages.isEmpty && advisor.draft.isEmpty)
+                .disabled(advisor.messages.isEmpty && advisor.draft.isEmpty && advisor.attachment == nil)
                 accountMenu
             }
             if store.isDemo && FinanceLayout.isPhone { demoIndicator }
         }
-        .font(.system(size: 12))
+        .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
     }
 
     private var demoIndicator: some View {
         Label("Вымышленные данные", systemImage: "eye")
             .foregroundStyle(Palette.muted)
-            .lineLimit(1)
+            .lineLimit(FinanceLayout.isPhone ? nil : 1)
     }
 
     private var accountMenu: some View {
@@ -194,6 +248,7 @@ struct FinanceAdvisorView: View {
                 Text(email)
                 Divider()
             }
+            if FinanceLayout.isPhone { Text("Используется твой тариф ChatGPT") }
             Link("Лимиты ChatGPT", destination: usageURL)
             Button("Отключить ChatGPT", role: .destructive) {
                 Task { await advisor.disconnect() }
@@ -201,13 +256,16 @@ struct FinanceAdvisorView: View {
         } label: {
             if FinanceLayout.isPhone {
                 Image(systemName: "person.crop.circle")
-                    .frame(minWidth: 42, minHeight: 42)
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(.rect)
             } else {
                 Label("Аккаунт ChatGPT", systemImage: "person.crop.circle")
             }
         }
+        #if os(macOS)
         .menuStyle(.borderlessButton)
+        #endif
         .fixedSize()
         .accessibilityLabel("Аккаунт ChatGPT")
         .disabled(connection.isDisconnecting)
@@ -230,10 +288,25 @@ struct FinanceAdvisorView: View {
             Button("Обновить список моделей") { advisor.loadModels(refresh: true) }
                 .disabled(advisor.isLoadingModels)
         } label: {
-            Text(advisor.selectedModel?.name ?? (advisor.isLoadingModels ? "Загрузка моделей…" : "Выбрать модель"))
-                .lineLimit(1)
+            let title = advisor.selectedModel?.name ?? (advisor.isLoadingModels ? "Загрузка моделей…" : "Выбрать модель")
+            #if os(iOS)
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                Image(systemName: "chevron.down")
+                    .font(.footnote)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(.rect)
+            #else
+            Text(title).lineLimit(1)
+            #endif
         }
+        #if os(macOS)
         .frame(maxWidth: 170)
+        #endif
         .accessibilityLabel("Модель ChatGPT")
         .accessibilityValue(advisor.selectedModel?.name ?? "")
         .help("Выбрать модель ChatGPT")
@@ -256,7 +329,8 @@ struct FinanceAdvisorView: View {
         } label: {
             if FinanceLayout.isPhone {
                 Image(systemName: "speedometer")
-                    .frame(minWidth: 38, minHeight: 42)
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(.rect)
             } else {
                 Label(advisor.speed.title, systemImage: "speedometer")
@@ -270,6 +344,14 @@ struct FinanceAdvisorView: View {
     }
 
     private func reviewRow(_ review: AdvisorStatementReview) -> some View {
+        #if os(iOS)
+        Button { reviewPresentation = review } label: {
+            Label("Проверить выписку (\(review.rows.count))", systemImage: "list.bullet.rectangle")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(FinanceButtonStyle())
+        .disabled(!isBookAvailable)
+        #else
         HStack(spacing: 9) {
             Image(systemName: "list.bullet.rectangle")
                 .foregroundStyle(Palette.accent)
@@ -283,19 +365,23 @@ struct FinanceAdvisorView: View {
         .font(.system(size: 12))
         .padding(9)
         .background(Palette.raised, in: RoundedRectangle(cornerRadius: 14))
+        #endif
     }
 
     private var transcript: some View {
         ScrollViewReader { reader in
             ScrollView {
+                #if os(iOS)
+                if compactComposer { conversationToolbar }
+                #endif
                 if advisor.messages.isEmpty {
-                    VStack(alignment: .leading, spacing: 13) {
+                    VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 12 : 13) {
                         Glyph("bubble.left", size: 42)
                         Text("Что хочешь узнать о бюджете?")
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(FinanceLayout.isPhone ? .title2.weight(.semibold) : .system(size: 24, weight: .semibold))
                             .accessibilityAddTraits(.isHeader)
                         Text("Помощник учитывает привычки в тратах по истории операций.")
-                            .font(.system(size: 13))
+                            .font(FinanceLayout.isPhone ? .body : .system(size: 13))
                             .foregroundStyle(Palette.muted)
                         ForEach(suggestions, id: \.self) { suggestion in
                             Button {
@@ -303,15 +389,20 @@ struct FinanceAdvisorView: View {
                                 composerFocused = true
                             } label: {
                                 Label(suggestion, systemImage: "arrow.up.left")
+                                    .frame(maxWidth: FinanceLayout.isPhone ? .infinity : nil, alignment: .leading)
+                                    .multilineTextAlignment(.leading)
                             }
                             .buttonStyle(FinanceButtonStyle())
                             .disabled(!isBookAvailable)
                         }
                     }
-                    .padding(23)
+                    .padding(FinanceLayout.isPhone ? 16 : 23)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    #if os(iOS)
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 20))
+                    #endif
                 } else {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 16 : 18) {
                         ForEach(advisor.messages) { message in
                             bubble(message.text, fromUser: message.role == .user)
                         }
@@ -327,33 +418,50 @@ struct FinanceAdvisorView: View {
                                 bubble(advisor.partialAnswer, fromUser: false)
                             }
                         }
-                        Color.clear.frame(height: 1).id("end")
-                            .accessibilityHidden(true)
                     }
-                    .padding(20)
+                    .padding(FinanceLayout.isPhone ? 4 : 20)
                 }
+                #if os(iOS)
+                VStack(alignment: .leading, spacing: 8) {
+                    chatStatus
+                    if compactComposer { dataNotice }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
+                Color.clear.frame(height: 1).id("end").accessibilityHidden(true)
             }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .defaultScrollAnchor(FinanceLayout.isPhone && advisor.messages.isEmpty ? .top : .bottom, for: .initialOffset)
+            .defaultScrollAnchor(FinanceLayout.isPhone && advisor.messages.isEmpty ? .top : .bottom, for: .sizeChanges)
             .onChange(of: advisor.messages.count) { _, _ in
-                reader.scrollTo("end", anchor: .bottom)
+                if !advisor.messages.isEmpty { reader.scrollTo("end", anchor: .bottom) }
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: advisor.issue) { _, issue in
+                if issue != nil { reader.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: advisor.attachment?.fileName) { _, file in
+                if file != nil && compactComposer { reader.scrollTo("end", anchor: .bottom) }
+            }
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(macOS)
         .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 25, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 25, style: .continuous).strokeBorder(Palette.line)
                 .allowsHitTesting(false)
         }
+        #endif
     }
 
     private func bubble(_ text: String, fromUser: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(fromUser ? "Ты" : "ИИ-помощник")
-                .font(.system(size: 11, weight: .semibold))
+                .font(FinanceLayout.isPhone ? .footnote.weight(.medium) : .system(size: 11, weight: .semibold))
                 .foregroundStyle(Palette.muted)
             messageText(text, fromUser: fromUser)
-                .font(.system(size: 14))
+                .font(FinanceLayout.isPhone ? .body : .system(size: 14))
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
@@ -374,14 +482,16 @@ struct FinanceAdvisorView: View {
     }
 
     private func errorRow(_ text: String) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "exclamationmark.circle")
-                .foregroundStyle(Palette.negative)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.system(size: 12))
-                .textSelection(.enabled)
-            Spacer(minLength: 0)
+        FinanceLayout.rowOnDesktop(spacing: FinanceLayout.isPhone ? 8 : 10, alignment: .center) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.circle")
+                    .foregroundStyle(Palette.negative)
+                    .accessibilityHidden(true)
+                Text(text)
+                    .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
+                    .textSelection(.enabled)
+            }
+            if !FinanceLayout.isPhone { Spacer(minLength: 0) }
             if isBookAvailable && advisor.reachedUsageLimit {
                 Link("Управлять лимитом", destination: usageURL)
                     .buttonStyle(FinanceButtonStyle(primary: true))
@@ -390,37 +500,61 @@ struct FinanceAdvisorView: View {
                     .buttonStyle(FinanceButtonStyle())
             }
         }
-        .padding(10)
+        .padding(FinanceLayout.isPhone ? 12 : 10)
         .background(Palette.raised, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    #if os(iOS)
+    private var dataNotice: some View {
+        Group {
+            if advisor.draft.count > 4_000 {
+                Text("До 4 000 символов")
+                    .foregroundStyle(Palette.negative)
+            } else if advisor.attachment != nil {
+                Text("Текст выписки отправится в OpenAI для разбора")
+            } else {
+                Text("Вопрос и сводка трат отправляются в OpenAI")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(Palette.muted)
+    }
+    #endif
+
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: FinanceLayout.isPhone ? 8 : 7) {
             if let attachment = advisor.attachment {
-                HStack(spacing: 7) {
+                HStack(spacing: 8) {
                     Label(attachment.fileName, systemImage: "doc.text")
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if FinanceLayout.isPhone { Spacer(minLength: 0) }
                     Button {
                         advisor.removeAttachment()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            #if os(iOS)
+                            .font(.title3)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                            #endif
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Убрать выписку")
                     .disabled(advisor.isAnswering)
                 }
-                .font(.system(size: 12))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .font(FinanceLayout.isPhone ? .subheadline : .system(size: 12))
+                .padding(.horizontal, FinanceLayout.isPhone ? 12 : 10)
+                .padding(.vertical, FinanceLayout.isPhone ? 0 : 6)
                 .background(Palette.raised, in: Capsule())
             }
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: FinanceLayout.isPhone ? 8 : 10) {
                 if advisor.isReadingAttachment {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel("Читаю выписку")
                 } else {
                     Button {
+                        if FinanceLayout.isPhone { composerFocused = false }
                         showFilePicker = true
                     } label: {
                         Image(systemName: "paperclip")
@@ -431,18 +565,27 @@ struct FinanceAdvisorView: View {
                     .disabled(advisor.isAnswering || advisor.statementReview != nil || !isBookAvailable)
                 }
                 TextField(
-                    advisor.attachment == nil ? "Спроси о своих финансах" : "Комментарий к выписке",
+                    advisor.attachment == nil
+                        ? (FinanceLayout.isPhone ? "Задай вопрос" : "Спроси о своих финансах")
+                        : (FinanceLayout.isPhone ? "Комментарий" : "Комментарий к выписке"),
                     text: $advisor.draft, axis: .vertical
                 )
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14))
+                    .font(FinanceLayout.isPhone ? .body : .system(size: 14))
+                    #if os(iOS)
+                    .lineLimit(1...(compactComposer ? 2 : 4))
+                    .frame(minHeight: 44)
+                    .contentShape(.rect)
+                    .onTapGesture { composerFocused = true }
+                    #else
                     .lineLimit(1...4)
+                    #endif
                     .focused($composerFocused)
                     .accessibilityLabel("Вопрос о финансах")
                     .disabled(!isBookAvailable)
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) { return .ignored }
-                        if isBookAvailable && advisor.canSend { advisor.send(book: book, asOf: Date()) }
+                        if isBookAvailable && advisor.canSend { sendMessage() }
                         return .handled
                     }
 
@@ -455,11 +598,12 @@ struct FinanceAdvisorView: View {
                     .buttonStyle(FinanceButtonStyle())
                     .accessibilityLabel("Остановить ответ")
                 } else {
-                    Button {
-                        advisor.send(book: book, asOf: Date())
-                    } label: {
-                        if advisor.attachment != nil {
+                    Button(action: sendMessage) {
+                        if advisor.attachment != nil && !FinanceLayout.isPhone {
                             Text("Разобрать")
+                        } else if advisor.attachment != nil {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.title3)
                         } else {
                             Image(systemName: "arrow.up")
                         }
@@ -470,7 +614,7 @@ struct FinanceAdvisorView: View {
                     .disabled(!isBookAvailable || !advisor.canSend)
                 }
             }
-            .padding(11)
+            .padding(FinanceLayout.isPhone ? 8 : 11)
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 23, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 23, style: .continuous)
@@ -478,6 +622,9 @@ struct FinanceAdvisorView: View {
                     .allowsHitTesting(false)
             }
 
+            #if os(iOS)
+            if !compactComposer { dataNotice }
+            #else
             FinanceLayout.rowOnDesktop(spacing: 7) {
                 HStack(spacing: 7) {
                     Text("Используется твой тариф ChatGPT")
@@ -495,7 +642,13 @@ struct FinanceAdvisorView: View {
             }
             .font(.system(size: 11))
             .foregroundStyle(Palette.muted)
+            #endif
         }
+    }
+
+    private func sendMessage() {
+        if FinanceLayout.isPhone { composerFocused = false }
+        advisor.send(book: book, asOf: Date())
     }
 
     private var composerActionHint: String {
